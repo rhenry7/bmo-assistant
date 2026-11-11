@@ -1,0 +1,54 @@
+#!/bin/bash
+# Writes a status report to the boot partition (readable on a Mac) on every
+# boot: Wi-Fi, internet, and how far the Transit Display setup got.
+OUT=/boot/transit-display/status.txt
+{
+  echo "=== Transit Display status $(date) ==="
+  echo "Pi model: $(tr -d '\0' </proc/device-tree/model 2>/dev/null)"
+  echo "OS: $(. /etc/os-release; echo "$PRETTY_NAME")"
+  echo "First user: $(getent passwd 1000 | cut -d: -f1)"
+  echo
+  echo "--- Wi-Fi ---"
+  echo "Radio blocked?"; rfkill list wifi 2>/dev/null | sed 's/^/  /'
+  if iwgetid -r >/dev/null 2>&1; then echo "Connected to Wi-Fi: yes"; else echo "Connected to Wi-Fi: NO"; fi
+  echo "Wi-Fi country: $(wpa_cli -i wlan0 get country 2>/dev/null)"
+  wpa_cli -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|ip_address)=' | sed 's/^/  /'
+  echo "Wi-Fi config has a network: $(grep -c 'ssid=' /etc/wpa_supplicant/wpa_supplicant.conf 2>/dev/null)"
+  echo
+  echo "--- Internet ---"
+  ip -4 -o addr show | awk '{print "  " $2 " " $4}'
+  if curl -sf --max-time 15 -o /dev/null "https://api-endpoint.mta.info/Dataservice/mtagtfsfeeds/nyct%2Fgtfs-g"; then
+    echo "  MTA train feed reachable: yes"
+  else
+    echo "  MTA train feed reachable: NO"
+  fi
+  echo "  board's live data:"
+  curl -sf --max-time 10 http://127.0.0.1:8080/api/state | python3 -c '
+import json, sys, time
+d = json.load(sys.stdin); now = time.time() * 1000
+for a in d["arrivals"]:
+    mins = [round((t - now) / 60000) for t in a["times"]][:3]
+    print("    %s %s: %s %s" % (a["route"], a["dest"], mins, a.get("note") or ""))
+w = d.get("weather") or {}
+print("    weather: %s %s" % (w.get("temp"), w.get("summary")))
+for name, err in (d.get("errors") or {}).items():
+    print("    FAILING %s: %s" % (name, err))
+' 2>&1 || echo "    (board service not answering)"
+  echo
+  echo "--- Touch & USB ---"
+  echo "  USB devices:"; lsusb 2>/dev/null | sed 's/^/    /'
+  echo "  input devices (touch shows here when it's detected):"
+  grep -E '^N: Name=' /proc/bus/input/devices 2>/dev/null | sed 's/^N: Name=/    /'
+  echo
+  echo "--- Heat & power ---"
+  echo "  temperature: $(vcgencmd measure_temp 2>/dev/null | cut -d= -f2)"
+  T=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2)
+  echo "  throttled flags: $T  (0x0 = never slowed down; anything else = low power or heat at some point)"
+  echo
+  echo "--- Setup ---"
+  echo "  setup service: $(systemctl is-enabled transit-display-setup.service 2>&1) / $(systemctl is-active transit-display-setup.service 2>&1)"
+  echo "  board service: $(systemctl is-enabled transit-display.service 2>&1) / $(systemctl is-active transit-display.service 2>&1)"
+  echo "  autologin: $(grep -h '^autologin-user' /etc/lightdm/lightdm.conf 2>/dev/null || echo off)"
+  echo "  last setup log lines:"; tail -n 25 /var/log/transit-display-setup.log 2>/dev/null | sed 's/^/    /'
+  echo "  setup service journal:"; journalctl -u transit-display-setup.service -b --no-pager -n 15 2>/dev/null | sed 's/^/    /'
+} > "$OUT" 2>&1

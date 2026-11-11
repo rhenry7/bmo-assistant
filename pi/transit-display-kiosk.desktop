@@ -1,0 +1,4 @@
+[Desktop Entry]
+Type=Application
+Name=Transit Display
+Exec=/bin/bash /boot/transit-display/pi/kiosk.sh

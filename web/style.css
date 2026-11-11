@@ -1,0 +1,25 @@
+/* The board is a single canvas (see led.js). On the Pi the page is exactly
+   1024×600; in a desktop browser the preview scales it to fit. */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  cursor: none;            /* touchscreen: no mouse pointer */
+  user-select: none;
+  touch-action: none;      /* swipes change pages, not the browser */
+}
+
+#board {
+  position: absolute;
+  top: 0;
+  left: 2px;               /* 1020 px of dots centered on the 1024 px panel */
+  width: 1020px;
+  height: 600px;
+  transform-origin: top left;
+}
+
+body.preview { cursor: default; background: #222; }
+body.preview #board { box-shadow: 0 0 0 1px #333, 0 20px 60px rgba(0, 0, 0, .6); }

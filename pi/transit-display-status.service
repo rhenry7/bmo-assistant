@@ -1,0 +1,13 @@
+[Unit]
+Description=Transit Display status report (to the boot partition)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Give Wi-Fi a minute to connect before reporting.
+ExecStartPre=/bin/sleep 60
+ExecStart=/bin/bash /boot/transit-display/pi/status.sh
+
+[Install]
+WantedBy=multi-user.target

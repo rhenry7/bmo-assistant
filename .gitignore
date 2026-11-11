@@ -1,0 +1,14 @@
+# Your settings: Bus Time key and home location. Copy config.example.json.
+config.json
+
+# Bundled Python packages (rebuild with scripts/vendor.sh) and local env
+vendor/
+.venv/
+__pycache__/
+*.pyc
+
+# macOS / logs
+.DS_Store
+._*
+status.txt
+*-log.txt

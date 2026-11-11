@@ -1,0 +1,59 @@
+{
+  "location": {
+    "name": "Your neighborhood",
+    "lat": 40.7128,
+    "lon": -74.006
+  },
+  "subway": [
+    {
+      "route": "L",
+      "stop": "L08",
+      "direction": "N",
+      "station": "Bedford Av",
+      "dest": "8 Av",
+      "label": "BEDFORD → 8 AV"
+    },
+    {
+      "route": "L",
+      "stop": "L08",
+      "direction": "S",
+      "station": "Bedford Av",
+      "dest": "Canarsie",
+      "label": "BEDFORD → CANARSIE"
+    }
+  ],
+  "buses": [
+    {
+      "route": "B62",
+      "stop": "YOUR_STOP_ID",
+      "stopName": "Your stop",
+      "dest": "Downtown Brooklyn",
+      "label": "→ DOWNTOWN BK"
+    }
+  ],
+  "sports": [
+    {
+      "league": "soccer/all",
+      "team": "359",
+      "name": "ARSENAL",
+      "short": "ARS",
+      "icon": "ball",
+      "color": "#ff3b30"
+    },
+    {
+      "league": "basketball/nba",
+      "team": "18",
+      "name": "KNICKS",
+      "short": "NYK",
+      "icon": "hoop",
+      "color": "#f58426"
+    }
+  ],
+  "busTimeKey": "",
+  "nightDim": {
+    "from": 23,
+    "to": 6
+  },
+  "pageSeconds": 20,
+  "autoAdvance": false
+}
