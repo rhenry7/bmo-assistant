@@ -28,6 +28,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "vendor"))
 os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
 from google.transit import gtfs_realtime_pb2  # noqa: E402
+sys.path.insert(0, str(ROOT / "server"))
+import answers as bmo_answers  # noqa: E402
+import voice as bmo_voice  # noqa: E402
 WEB = ROOT / "web"
 # On the Pi, settings live on the card's boot partition (editable from a Mac):
 # TRANSIT_CONFIG=/boot/transit-display/config.json. Otherwise the repo copy.
@@ -234,8 +237,8 @@ class State:
                 "errors": dict(ERRORS),
                 "sports": self.sports,
                 "pageSeconds": CONFIG.get("pageSeconds", 20),
-                # false: stay on the first page (transit) unless swiped.
-                "autoAdvance": CONFIG.get("autoAdvance", True),
+                # false: stay on BMO's face, back to it 10 s after a swipe.
+                "autoAdvance": CONFIG.get("autoAdvance", False),
             }
 
 
@@ -266,6 +269,8 @@ def summarize_game(e, team_id):
         "detail": st.get("shortDetail") or st.get("detail") or "",
         "date": e["date"],
         "opp": them["team"].get("abbreviation", "?"),
+        # Spoken by BMO ("the Pacers"); the board shows "opp".
+        "oppName": them["team"].get("shortDisplayName") or them["team"].get("displayName") or "",
         "home": us.get("homeAway") == "home",
         "us": score(us),
         "them": score(them),
@@ -291,10 +296,16 @@ def every(seconds, fn, name):
 
 class Handler(SimpleHTTPRequestHandler):
     state: State = None
+    voice = None
 
     def do_GET(self):
-        if self.path.split("?")[0] == "/api/state":
-            body = json.dumps(self.state.snapshot()).encode()
+        path = self.path.split("?")[0]
+        if path in ("/api/state", "/api/voice"):
+            if path == "/api/state":
+                data = self.state.snapshot()
+            else:  # polled a few times a second by the board
+                data = self.voice.snapshot() if self.voice else {"state": "off", "text": "", "at": 0}
+            body = json.dumps(data).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
@@ -326,6 +337,8 @@ def main():
     every(60, state.fetch_sports, "sports")
 
     Handler.state = state
+    Handler.voice = bmo_voice.start(
+        CONFIG, ROOT, answer=lambda q: bmo_answers.answer(q, state.snapshot(), CONFIG))
     server = ThreadingHTTPServer((args.host, args.port), partial(Handler, directory=str(WEB)))
     print(f"Transit Display on http://{args.host}:{args.port}")
     server.serve_forever()

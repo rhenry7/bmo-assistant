@@ -16,7 +16,7 @@ CARD=/Volumes/bootfs
 export COPYFILE_DISABLE=1   # no macOS ._ files on the card
 mkdir -p "$CARD/transit-display"
 rsync -r --delete --exclude '__pycache__' --exclude '.DS_Store' --exclude 'wpa_supplicant.conf' \
-  web server pi vendor "$CARD/transit-display/"
+  web server pi vendor sounds "$CARD/transit-display/"
 cp config.json "$CARD/transit-display/config.json"
 
 if [ "${1:-}" != "--update" ]; then

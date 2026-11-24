@@ -13,7 +13,9 @@ LOG=$APP/firstrun-log.txt
   # The board's service: serves the page + fetches live data, on every boot.
   sed "s/__USER__/$USER_NAME/" "$APP/pi/transit-display.service" > /etc/systemd/system/transit-display.service
   cp "$APP/pi/transit-display-status.service" /etc/systemd/system/
-  systemctl enable transit-display.service transit-display-status.service
+  # BMO's ears: built once, on the first boot with internet (see setup-voice.sh).
+  cp "$APP/pi/bmo-voice-setup.service" /etc/systemd/system/
+  systemctl enable transit-display.service transit-display-status.service bmo-voice-setup.service
 
   # The earlier, internet-dependent installer isn't needed any more.
   systemctl disable transit-display-setup.service 2>/dev/null

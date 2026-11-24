@@ -1,0 +1,252 @@
+"""Tests for BMO's ears (server/voice.py), with made-up audio and a fake
+transcriber: no mic or whisper needed.  python3 -m unittest discover tests"""
+import array
+import io
+import math
+import random
+import sys
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "server"))
+import voice  # noqa: E402
+
+RATE = voice.RATE
+
+
+def noise(ms, level=60):
+    rnd = random.Random(ms)
+    return array.array("h", (int(rnd.gauss(0, level)) for _ in range(RATE * ms // 1000))).tobytes()
+
+
+def tone(ms, level=4000):
+    return array.array("h", (int(level * math.sin(2 * math.pi * 220 * i / RATE)) for i in range(RATE * ms // 1000))).tobytes()
+
+
+def run(audio, said):
+    """Feeds [audio] through a Voice whose transcriber returns [said] in order."""
+    said = list(said)
+    heard_bursts = []
+
+    def transcribe(pcm):
+        heard_bursts.append(len(pcm))
+        return said.pop(0)
+
+    beeps = []
+    v = voice.Voice(transcribe, play=beeps.append, log=lambda m: None)
+    v.run_stream(io.BytesIO(audio + noise(1500)), realtime=False)
+    return v, heard_bursts, beeps
+
+
+class WakeWords(unittest.TestCase):
+    def test_spellings_whisper_uses(self):
+        for text in ["Hey BMO, what's the weather?", "hey b.m.o. what's the weather?", "Hey Beemo what's the weather?",
+                     "Hey, BMO. What's the weather?", "Hi Bemo, what's the weather?", "OK BMO what's the weather?",
+                     "A BMO, what's the weather?"]:
+            woke, rest = voice.split_wake(text)
+            self.assertTrue(woke, text)
+            self.assertEqual(rest.lower().rstrip("?"), "what's the weather", text)
+
+    def test_bare_wake(self):
+        self.assertEqual(voice.split_wake("Hey BMO."), (True, ""))
+
+    def test_not_wake(self):
+        for text in ["What's the weather?", "hey bob", "they bmo", "", "The BMO account"]:
+            self.assertFalse(voice.split_wake(text)[0], text)
+
+    def test_clean_transcript(self):
+        self.assertEqual(voice.clean_transcript(" [BLANK_AUDIO]\n"), "")
+        self.assertEqual(voice.clean_transcript("(wind blowing) Hey BMO [music]"), "Hey BMO")
+
+
+class Detector(unittest.TestCase):
+    def test_finds_each_burst(self):
+        audio = noise(1000) + tone(1200) + noise(1200) + tone(700) + noise(1200)
+        _, bursts, _ = run(audio, ["one", "two"])
+        self.assertEqual(len(bursts), 2)
+        # The first burst holds the speech plus pre-roll and the silence that ended it.
+        self.assertAlmostEqual(bursts[0] / 2 / RATE, 1.2 + 0.3 + 0.8, delta=0.15)
+
+    def test_ignores_clicks_and_quiet(self):
+        _, bursts, _ = run(noise(2000) + tone(60) + noise(2000), [])
+        self.assertEqual(bursts, [])
+
+    def test_long_speech_is_cut_at_the_limit(self):
+        _, bursts, _ = run(noise(500) + tone(13_000) + noise(1000), ["a", "b"])
+        self.assertEqual(len(bursts), 2)
+
+
+class Flow(unittest.TestCase):
+    def test_wake_and_question_in_one_breath(self):
+        v, _, beeps = run(noise(500) + tone(1500) + noise(1000), ["Hey BMO, who wrote The Jungle Book?"])
+        self.assertEqual(v.snapshot()["state"], "answered")
+        self.assertEqual(v.snapshot()["question"], "who wrote The Jungle Book?")
+        self.assertEqual(v.snapshot()["text"], voice.DONT_KNOW)
+        self.assertEqual(beeps, [])
+
+    def test_wake_then_question(self):
+        audio = noise(500) + tone(600) + noise(1000) + tone(1200) + noise(1000)
+        v, _, beeps = run(audio, ["Hey BMO.", "What's the weather?"])
+        self.assertEqual(len(beeps), 1)
+        self.assertEqual(v.snapshot()["state"], "answered")
+        self.assertEqual(v.snapshot()["question"], "What's the weather?")
+
+    def test_beep_echo_keeps_listening(self):
+        audio = noise(500) + tone(600) + noise(1000) + tone(300) + noise(1000) + tone(1200) + noise(1000)
+        v, _, _ = run(audio, ["Hey BMO", "[BEEP]", "What's the weather?"])
+        self.assertEqual(v.snapshot()["question"], "What's the weather?")
+
+    def test_other_talk_is_ignored(self):
+        v, bursts, _ = run(noise(500) + tone(1500) + noise(1000), ["I'll grab coffee later"])
+        self.assertEqual(len(bursts), 1)
+        self.assertEqual(v.snapshot()["state"], "idle")
+
+    def test_transcriber_error_does_not_stop_listening(self):
+        calls = []
+
+        def transcribe(pcm):
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return "Hey BMO what time is it"
+
+        v = voice.Voice(transcribe, log=lambda m: None)
+        v.run_stream(io.BytesIO(noise(500) + tone(800) + noise(1000) + tone(800) + noise(1500)), realtime=False)
+        self.assertEqual(v.snapshot()["question"], "what time is it")
+
+    def test_question_times_out(self):
+        v = voice.Voice(lambda pcm: "Hey BMO", log=lambda m: None)
+        v.on_burst(b"")
+        self.assertEqual(v.snapshot()["state"], "listening")
+        v.waiting_since = time.time() - voice.ASK_TIMEOUT_S - 1
+        v.tick()
+        self.assertEqual(v.snapshot()["state"], "idle")
+
+    def test_answers_and_speaks(self):
+        said, states = [], []
+        v = voice.Voice(lambda pcm: "Hey BMO what's the weather", log=lambda m: None,
+                        answer=lambda q: f"answer to {q}")
+        v.speak = lambda text: (states.append(v.snapshot()["state"]), said.append(text))
+        self.assertTrue(v.on_burst(b""))
+        self.assertEqual(said, ["answer to what's the weather"])
+        self.assertEqual(states, ["speaking"])
+        self.assertEqual(v.snapshot()["state"], "answered")
+
+    def test_answer_error_is_spoken_kindly(self):
+        v = voice.Voice(lambda pcm: "Hey BMO hi", log=lambda m: None, answer=lambda q: 1 / 0)
+        v.on_burst(b"")
+        self.assertIn("Oops", v.snapshot()["text"])
+
+    def test_mic_backlog_dropped_after_speaking(self):
+        class Stream(io.BytesIO):
+            drained = 0
+
+            def drain(self):
+                Stream.drained += 1
+        v = voice.Voice(lambda pcm: "Hey BMO hi", log=lambda m: None)
+        v.run_stream(Stream(noise(500) + tone(800) + noise(1500)), realtime=False)
+        self.assertEqual(Stream.drained, 1)
+
+    def test_answer_fades_back_to_idle(self):
+        v = voice.Voice(lambda pcm: "", log=lambda m: None)
+        v.set("answered", "hi")
+        v.state["at"] -= (voice.HEARD_SHOW_S + 1) * 1000
+        self.assertEqual(v.snapshot()["state"], "idle")
+
+
+class Prompt(unittest.TestCase):
+    def test_names_from_config(self):
+        cfg = {"sports": [{"name": "KNICKS"}], "subway": [{"route": "G", "station": "Classon Av"}],
+               "buses": [{"route": "B38"}]}
+        self.assertEqual(voice.whisper_prompt(cfg), voice.WHISPER_PROMPT + " Knicks, G train, Classon Av, B38 bus.")
+        self.assertEqual(voice.whisper_prompt({}), voice.WHISPER_PROMPT)
+
+
+class Clips(unittest.TestCase):
+    def test_picks_from_the_folder(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "thinking").mkdir()
+            Path(d, "thinking", "a.wav").write_bytes(b"RIFF-a")
+            sounds = voice.Sounds(d)
+            self.assertEqual(sounds.pick("thinking"), b"RIFF-a")
+            self.assertIsNone(sounds.pick("greeting"))
+            self.assertIsNone(voice.Sounds(Path(d, "missing")).pick("thinking"))
+
+    def test_slow_answer_plays_thinking_clip(self):
+        played = []
+
+        class OneClip:
+            def pick(self, kind):
+                return kind.encode()
+
+        def slow(q):
+            time.sleep(0.25)
+            return "done"
+
+        v = voice.Voice(lambda pcm: "Hey BMO what's up", play=played.append, log=lambda m: None,
+                        answer=slow, sounds=OneClip())
+        old = voice.THINKING_AFTER_S
+        voice.THINKING_AFTER_S = 0.05
+        try:
+            v.on_burst(b"")
+        finally:
+            voice.THINKING_AFTER_S = old
+        self.assertEqual(played, [b"thinking"])
+        self.assertEqual(v.snapshot()["text"], "done")
+
+    def test_fast_answer_plays_nothing(self):
+        played = []
+        v = voice.Voice(lambda pcm: "Hey BMO hi", play=played.append, log=lambda m: None,
+                        answer=lambda q: "hello", sounds=voice.Sounds(ROOT / "sounds"))
+        v.on_burst(b"")
+        self.assertEqual(played, [])
+
+    def test_repo_has_greetings(self):
+        self.assertIsNotNone(voice.Sounds(ROOT / "sounds").pick("greeting"))
+
+
+class Speaking(unittest.TestCase):
+    def test_sentences(self):
+        import speak
+        self.assertEqual(speak.sentences("It's 43 degrees. No rain expected today."),
+                         ["It's 43 degrees.", "No rain expected today."])
+        self.assertEqual(speak.sentences("It's 5:05 PM."), ["It's 5:05 PM."])
+
+    def test_plays_each_sentence_in_order(self):
+        import speak
+        played = []
+        orig = speak.synthesize
+        speak.synthesize = lambda cmd, model, text, pitch, speaker=None, effect=None: text
+        try:
+            ok = speak.Speaker([], "", played.append)("One. Two! Three?")
+        finally:
+            speak.synthesize = orig
+        self.assertTrue(ok)
+        self.assertEqual(played, ["One.", "Two!", "Three?"])
+
+    def test_console_effect_keeps_length(self):
+        import speak
+        import wave as w
+        wav = voice.to_wav(array.array("h", (int(8000 * math.sin(i / 5)) for i in range(4000))).tobytes())
+        with w.open(io.BytesIO(speak.console(wav))) as r:
+            self.assertEqual(r.getnframes(), 4000)
+
+    def test_repitch_raises_the_rate(self):
+        import speak
+        wav = voice.to_wav(b"\0\0" * 1000)
+        import wave as w
+        with w.open(io.BytesIO(speak.repitch(wav, 1.25))) as r:
+            self.assertEqual(r.getframerate(), 20_000)
+            self.assertEqual(r.getnframes(), 1000)
+
+
+class Devices(unittest.TestCase):
+    def test_beep_is_a_wav(self):
+        self.assertTrue(voice.beep_wav().startswith(b"RIFF"))
+
+
+if __name__ == "__main__":
+    unittest.main()

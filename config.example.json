@@ -54,6 +54,16 @@
     "from": 23,
     "to": 6
   },
+  "voice": {
+    "enabled": true,
+    "mic": "auto",
+    "speaker": "auto",
+    "beep": true,
+    "clips": true,
+    "voiceName": "en_GB-semaine-medium",
+    "speaker_id": 3,
+    "pitch": 1.0
+  },
   "pageSeconds": 20,
   "autoAdvance": false
 }

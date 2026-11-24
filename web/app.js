@@ -1,5 +1,6 @@
-// Transit Display: an LED dot-matrix board with pages you swipe between
-// (or that advance by themselves): transit, sports, today. Data comes from
+// BMO Assistant: BMO's face, then LED dot-matrix pages you swipe between
+// (or that advance by themselves): transit, sports, today. The face is home:
+// the board starts there and slides back to it 10 s after the last touch. Data comes from
 // /api/state (the Pi's service); without it (?demo, or a laptop preview)
 // it shows demo data.
 "use strict";
@@ -12,7 +13,7 @@ const PITCH = 6;
 const REFRESH_MS = 20_000;
 const STALE_AFTER_MS = 2 * 60_000;
 const SLIDE_MS = 380;
-const PAUSE_AFTER_TOUCH_MS = 60_000;
+const PAUSE_AFTER_TOUCH_MS = 10_000;
 
 const C = {
   amber: "#ffb000",
@@ -281,7 +282,149 @@ function drawToday(m) {
   m.text(wx.rainAt ? (wx.rainAt === "now" ? "RAIN NOW :(" : `RAIN AROUND ${wx.rainAt}`) : "NO RAIN TODAY :)", 4, 78, C.yellow, 2);
 }
 
-const PAGES = [drawTransit, drawSports, drawToday];
+// ── BMO's face ────────────────────────────────────────────────────
+// Drawn smooth (not in LED dots) straight onto the canvas, from the
+// 800×480 face.gif: eyes open for 2 s, then a quick blink.
+
+const FACE = {
+  bg: "#80e6d1",
+  ink: "#211f20",
+  eyes: [250.5, 535.5],
+  eyeY: 122,
+  eyeW: 26,
+};
+// [until ms in the 2320 ms loop, eye height]; 0 = closed (a small arc).
+const BLINK = [[2000, 29], [2070, 19], [2140, 10], [2240, 0], [2310, 10], [2320, 19]];
+
+// What BMO's doing (/api/voice): idle, listening, thinking (text = the
+// question), speaking, answered (text = the answer).
+let voice = { state: "idle", text: "" };
+
+async function pollVoice() {
+  if (demo) {
+    // ?demo&voice=listening | thinking:who wrote the jungle book | speaking:Rudyard Kipling!
+    const v = params.get("voice");
+    if (v) voice = { state: v.split(":")[0], text: v.split(":").slice(1).join(":") };
+    return;
+  }
+  try {
+    const res = await fetch("/api/voice", { cache: "no-store" });
+    if (res.ok) voice = await res.json();
+  } catch (_) {
+    // Server restarting: keep the last state.
+  }
+}
+
+const voiceActive = () => ["listening", "thinking", "speaking", "answered", "heard"].includes(voice.state);
+
+/** Words wrapped to [maxW] px, at most [maxLines] lines (the last ends in "…"). */
+function wrapLines(g, text, maxW, maxLines) {
+  const lines = [];
+  let line = "";
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    const next = line ? line + " " + word : word;
+    if (g.measureText(next).width <= maxW || !line) { line = next; continue; }
+    lines.push(line);
+    line = word;
+  }
+  if (line) lines.push(line);
+  if (lines.length > maxLines) {
+    lines.length = maxLines;
+    let last = lines[maxLines - 1];
+    while (last && g.measureText(last + "…").width > maxW) last = last.slice(0, -1);
+    lines[maxLines - 1] = last.trimEnd() + "…";
+  }
+  return lines;
+}
+
+/** Under BMO's smile: "Listening…", the question while it thinks, then the answer. */
+function drawCaption(g) {
+  const dots = ".".repeat(1 + (Math.floor(Date.now() / 400) % 3));
+  const font = (size) => `600 ${size}px "DejaVu Sans", "Helvetica Neue", Arial, sans-serif`;
+  g.textAlign = "center";
+  g.textBaseline = "top";
+  const block = (text, y, size, maxLines) => {
+    g.font = font(size);
+    const lines = wrapLines(g, text, 700, maxLines);
+    lines.forEach((l, i) => g.fillText(l, 400, y + i * size * 1.25));
+    return y + lines.length * size * 1.25;
+  };
+  if (voice.state === "listening") block("Listening" + dots, 330, 34, 1);
+  else if (voice.state === "thinking") {
+    const y = block(`“${voice.text}”`, 320, 26, 2);
+    block("Hmm" + dots, y + 10, 34, 1);
+  } else if (["speaking", "answered", "heard"].includes(voice.state)) {
+    const size = voice.text.length > 140 ? 24 : voice.text.length > 70 ? 28 : 34;
+    block(voice.text, 320, size, 4);
+  }
+}
+
+/** 0 (closed) to 1 (wide): a chattering mouth while BMO talks. */
+function mouthOpen() {
+  if (voice.state !== "speaking") return 0;
+  const t = Date.now() / 1000;
+  return Math.max(0, 0.55 + 0.45 * Math.sin(t * 17) * Math.sin(t * 5.3 + 1));
+}
+
+/** Paints the face with its left edge at canvas x [left] (for slides). */
+function drawFace(g, left, dim) {
+  const W = COLS * PITCH, H = ROWS * PITCH;
+  const s = H / 480;
+  g.save();
+  g.beginPath();
+  g.rect(left, 0, W, H);
+  g.clip();
+  g.globalAlpha = 1;
+  g.fillStyle = FACE.bg;
+  g.fillRect(left, 0, W, H);
+  g.translate(left + (W - 800 * s) / 2, 0);
+  g.scale(s, s);
+  g.fillStyle = g.strokeStyle = FACE.ink;
+  g.lineCap = "round";
+
+  const t = Date.now() % BLINK.at(-1)[0];
+  const listening = voice.state === "listening";
+  // Wide open while listening; no blinking while BMO is busy.
+  const h = listening ? 36 : voiceActive() ? 29 : BLINK.find(([until]) => t < until)[1];
+  const w = listening ? 32 : FACE.eyeW;
+  for (const x of FACE.eyes) {
+    g.beginPath();
+    if (h === 0) {
+      g.lineWidth = 2.5;
+      g.moveTo(x - 12, FACE.eyeY + 2);
+      g.quadraticCurveTo(x, FACE.eyeY - 5, x + 12, FACE.eyeY + 2);
+      g.stroke();
+    } else {
+      g.ellipse(x, FACE.eyeY, w / 2, h / 2, 0, 0, Math.PI * 2);
+      g.fill();
+    }
+  }
+  g.beginPath();
+  g.lineWidth = 6;
+  g.moveTo(293, 213);
+  g.quadraticCurveTo(400, 283, 506, 213);
+  const open = mouthOpen();
+  if (open > 0.05) {
+    // Talking: the smile becomes an open mouth, the lower lip dropping.
+    g.quadraticCurveTo(400, 283 + open * 70, 293, 213);
+    g.fill();
+  }
+  g.stroke();
+  drawCaption(g);
+  g.restore();
+
+  if (dim < 1) {
+    g.save();
+    g.globalAlpha = 1 - dim;
+    g.fillStyle = "#000";
+    g.fillRect(left, 0, W, H);
+    g.restore();
+  }
+}
+
+// Page 0 is the face (drawn by drawFace, not into the LED matrix).
+const FACE_PAGE = 0;
+const PAGES = [null, drawTransit, drawSports, drawToday];
 
 // ── Carousel ──────────────────────────────────────────────────────
 
@@ -296,6 +439,7 @@ let shownSince = Date.now();
 
 function drawPage(m, i) {
   m.clear();
+  if (i === FACE_PAGE) return;
   PAGES[i](m);
   // Page dots along the bottom edge.
   const n = PAGES.length, w = n * 4 - 2, x0 = Math.round((COLS - w) / 2);
@@ -317,6 +461,9 @@ function render(t) {
     drawPage(other, slide.to);
     const offset = -Math.round(ease * COLS) * slide.dir;
     screen.paint(frame, offset, other);
+    const otherOffset = offset + (offset < 0 ? COLS : -COLS);
+    if (slide.from === FACE_PAGE) drawFace(screen.ctx, offset * PITCH, screen.dim);
+    if (slide.to === FACE_PAGE) drawFace(screen.ctx, otherOffset * PITCH, screen.dim);
     if (p >= 1) {
       page = slide.to;
       slide = null;
@@ -325,14 +472,20 @@ function render(t) {
   } else {
     drawPage(frame, page);
     screen.paint(frame);
+    if (page === FACE_PAGE) drawFace(screen.ctx, 0, screen.dim);
+  }
+  // "Hey BMO": show the face straight away, and stay on it while BMO's busy.
+  if (voiceActive()) {
+    pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS;
+    if (page !== FACE_PAGE || slide) { slide = null; page = FACE_PAGE; shownSince = Date.now(); }
   }
   const pageMs = (state?.pageSeconds || 20) * 1000;
-  const auto = state?.autoAdvance !== false;
+  const auto = state?.autoAdvance === true;
   const idle = !slide && Date.now() > pausedUntil;
   if (auto && idle && Date.now() - shownSince > pageMs) go(1);
-  // Not rotating: the train times are home; come back to them a minute
-  // after the last touch.
-  if (!auto && idle && page !== 0) go(-page);
+  // Not rotating: BMO's face is home; come back to it 10 s after the last
+  // touch.
+  if (!auto && idle && page !== FACE_PAGE) go(-page);
 }
 
 // ~30 fps is plenty for dots, and easier on the Pi.
@@ -378,10 +531,15 @@ function fitPreview() {
   canvas.style.transform = `translate(${(window.innerWidth - 1020 * s) / 2}px, ${(window.innerHeight - 600 * s) / 2}px) scale(${s})`;
 }
 
-if (params.has("page")) page = Math.max(0, Math.min(PAGES.length - 1, Number(params.get("page")) || 0));
+if (params.has("page")) {
+  page = Math.max(0, Math.min(PAGES.length - 1, Number(params.get("page")) || 0));
+  pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS; // stay a moment before going home
+}
 window.addEventListener("resize", fitPreview);
 fitPreview();
 refresh().then(() => requestAnimationFrame(loop));
 setInterval(refresh, REFRESH_MS);
+setInterval(pollVoice, 300);
+pollVoice();
 setInterval(nightDim, 60_000);
 nightDim();
