@@ -196,6 +196,34 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
     - The cost: in about 1 answer in 5, a ~0.15 s longer pause at a colon or semicolon. Listen for it on the Pi.
     - Also fixed: `make()` could raise a KeyError (and say nothing) if `prepare()` swapped `ready` between its two reads. A cut-short round now drops pieces no answer says any more.
     - Lookups (Claude, then Wikipedia) share one 30 s budget (`LOOKUP_S`, `brain.lookupS`). Before, they could take up to 3 × 25 + 2 × 10 s.
+- **2026-12-09 (evening): optimization pass with simulations (nothing tried on the Pi yet).** Three agents worked in parallel (listening, answers, system), each critiqued by another; fixes from the critiques and an end-to-end simulation were merged. 94 tests pass. Simulation scripts: the session scratchpad (`listen/`, `answer/`, `system/`, `final/`), not kept in the repo.
+  - **Listening (`voice.py`):**
+    - A burst also ends after `END_SOFT_MS` (900 ms) under `END_RATIO` (a quarter) of the talker's own recent loud level, so a TV well under the talker no longer holds it open. Simulated, TV 15 dB under: the end is heard after 0.86 s instead of 3.4 s (median). No gain when the TV is within about 10 dB of the talker.
+    - A 10 s slice whose question looks unfinished (`cut_short`: "what's the–") is held (`Voice.carry`) and joined with the next slice: once at most, capped at `CARRY_MAX_S`. The slice after a cut keeps the speech it carries over, so it's never dropped as too short. A held question gets a fresh `ASK_TIMEOUT_S` wait, and speech still waiting to be understood counts as talking in `tick()` (it used to be dropped).
+    - Weak greetings added: high, i, im, k, say, so. A one-letter greeting needs a space or comma before the name, so "IBM, oh well" doesn't wake. `kbmo` is a name.
+    - Whisper logs its load/encode/decode split on runs 2 and 200: "whisper run took …". Use it to decide on a resident whisper-server.
+    - Rejected, with numbers: a shorter end wait (splits questions at 0.55 s pauses), a full audio context (2.75× slower on the Pi), dropping the name prompt (wakes 134 → 88), 2 threads (slower).
+  - **Answers (`speak.py`, `voice.Prepare`):**
+    - With a TV on, the mic hears speech 96–99 % of the time, so Prepare never ran. `Prepare.busy()` now waits only while someone is talking to BMO (waiting for a question, a held question, or not idle), and Piper runs at `PIPER_NICE` (10) so it doesn't slow whisper (simulated: 1.7× slower without it, 1.02× with it). Answers aren't slowed, because whisper never runs while BMO answers.
+    - Prepare checks every 3 s (`PREPARE_EVERY_S`) and only runs when an answer's text changed. Each piece is usable as soon as it's made.
+    - Simulated "stop talking → first word" (p50/p90): quiet room 1.79/2.07 s (unchanged). TV 15 dB under: 3.29/3.70 → 2.26/2.91 s. TV as loud as the talker: 5.76/9.51 → 4.92/8.44 s. A whole train answer is ready 77–89 % of the time. Piper is busy about 32–39 % of the time, at low priority.
+    - Pieces already made play as one sound (`join_wavs`, quiet trimmed to `SENTENCE_GAP_MS` = 150 ms), so there's no extra gap from starting `aplay` again. `pieces()` never leaves a piece of one or two words on either side of a cut.
+    - Lookups keep `WIKI_SPARE_S` (6 s) of the 30 s budget for Wikipedia.
+  - **System:**
+    - The face page sleeps between picture changes and only after a paint. Headless Chrome on the Mac: page CPU down about 85 % while resting.
+    - `user.slice` `CPUWeight=50` (from firstrun) and Chromium `nice 10`, so whisper and Piper win.
+    - `transit-display.service` no longer waits for network-online. Feeds retry after 5, 10, 20 s, then every 30 s.
+    - `deploy.sh`: fixed a `pkill` that killed its own remote shell (the screen would stay closed after every deploy). Also checks the board folder, uses ssh keep-alive, and waits for Chromium to exit.
+    - `install-to-card.sh` keeps file times, so it doesn't rewrite unchanged files on the FAT card.
+    - The unit and slice changes reach an already-set-up Pi only with `./scripts/deploy.sh --setup` (or a card reinstall).
+  - **Check on the Pi:**
+    - The pause at colons in train answers.
+    - "first sentence made in 0.0 s" with the TV on.
+    - "whisper run took …".
+    - `systemctl show user.slice -p CPUWeight` shows 50.
+    - The first deploy reopens the board.
+    - Booting without Wi-Fi still shows the face.
+  - **Not done (a privacy/log decision for the user):** log only what comes after "Hey BMO". With a TV, the "heard" lines are 500–1300 an hour, the card log holds only a few hours, and it keeps TV transcripts. Those lines are also what built the wake-word map.
 - **2026-12-09: "Hey BMO" was often missed.** The log showed "background 0, speech needs 250" all day: the room (TV, a meeting) never dropped below `MIN_RMS`, and the detector only learned the background while it was quiet, so it never learned it.
   - So no pause was ever found, and all sound became back-to-back 10 s slices. Only the first 6 s of each was understood (`WAKE_LISTEN_S`), and "Hey," could land in one slice and the rest in the next. Whisper also wrote "Hey, PMO".
   - Fixes in `voice.py`:
@@ -228,9 +256,7 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
   - `END_SILENCE_MS` is now 600 (was 800).
   - The board repaints only when the picture changes (it used to repaint at 30 fps), which frees CPU for whisper.
   - Logs now include "speaking X s after you stopped talking" and "catching up on N bursts".
-- **Nothing committed since `6182eef`:** the face, hold-to-exit, intent matrix, brain and voice v2 changes are all uncommitted.
 - **Open offers to the user:**
-  - Commit the changes.
   - Uninstall Homebrew cmake/sox/ollama.
   - Restore the deleted `gemma:latest` Ollama model with `ollama pull gemma`.
 

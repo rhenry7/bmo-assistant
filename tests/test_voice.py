@@ -545,6 +545,34 @@ class Ahead(unittest.TestCase):
         v.set("thinking")                  # someone asked BMO something: wait
         self.assertIsNone(p.once())
 
+    def test_prepare_runs_with_talk_in_the_room(self):
+        # A TV keeps the mic hearing speech (and whisper busy) nearly all the
+        # time; only someone talking TO BMO makes it wait.
+        sp, made = self.speaker([])
+        v = voice.Voice(transcribe=None, log=lambda m: None, speak=sp)
+        v.busy, v.more_speech = True, lambda: True
+        p = voice.Prepare(v, {"weather": "It's 45. Clear."}.get, ["weather"], log=lambda m: None)
+        self.assertEqual(p.once(), 2)
+        v.waiting_since = time.time()       # "Hey BMO": wait for the question
+        self.assertIsNone(p.once())
+
+    def test_prepare_skips_when_nothing_changed(self):
+        sp, made = self.speaker([])
+        v = voice.Voice(transcribe=None, log=lambda m: None, speak=sp)
+        answers = {"weather": "It's 45. Clear."}
+        p = voice.Prepare(v, answers.get, ["weather"], log=lambda m: None)
+        p.once()
+        self.assertEqual(p.once(), 0)
+        answers["weather"] = "It's 46. Clear."
+        p.once()
+        self.assertEqual(made, ["It's 45.", "Clear.", "It's 46."])
+
+    def test_each_prepared_piece_is_usable_at_once(self):
+        sp, _ = self.speaker([])
+        seen = []
+        sp.prepare(["One. Two."], pause=lambda: seen.append(dict(sp.ready)) and False)
+        self.assertIn("One.", seen[-1])     # ready before the round ends
+
     TRAIN = "At Classon Avenue: the G to Court Square in {} minutes, then 10; and to Church Avenue in 8 minutes."
 
     def test_pieces(self):

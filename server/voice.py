@@ -69,7 +69,7 @@ DONT_KNOW = "I don't know that one yet. Ask me about the weather, the trains, or
 THINKING_AFTER_S = 1.2     # play a "let me think" clip if an answer takes longer
 THINKING_EVERY_S = 5
 MIC_LOG_S = 300            # log the mic's loudest level this often
-PREPARE_EVERY_S = 15       # make the sound of common answers ahead this often (Prepare)
+PREPARE_EVERY_S = 3        # make the sound of common answers ahead this often (Prepare)
 LOG_MAX_BYTES = 2_000_000
 
 
@@ -334,18 +334,25 @@ class Prepare:
         self.questions = questions
         self.log = log
         self.logged = False
+        self.last = None              # the answers the last full round made
 
     def busy(self):
+        """Is someone talking to BMO? (Not just talk in the room: with a TV on
+        the mic hears speech nearly all the time, and this never ran. Piper
+        is niced, so it doesn't slow whisper.)"""
         v = self.voice
-        return bool(v.busy or v.waiting_since is not None or v.more_speech()
+        return bool(v.waiting_since is not None or v.carry is not None
                     or v.snapshot()["state"] != "idle")
 
     def once(self):
         if self.busy():
             return None
         texts = [t for t in (self.preview(q) for q in self.questions) if t]
+        if texts == self.last:
+            return 0          # nothing changed since a full round
         started = time.time()
         made = self.voice.speak.prepare(texts, pause=self.busy)
+        self.last = None if self.busy() else texts   # cut short: try again
         if not self.logged and texts:
             self.log(f"voice: {len(texts)} answers ready ahead ({made} sentences made in {time.time() - started:.1f} s)")
             self.logged = True
@@ -357,7 +364,7 @@ class Prepare:
                 self.once()
             except Exception as e:  # never stop BMO over this
                 self.log(f"voice: preparing answers failed: {e}")
-            time.sleep(PREPARE_EVERY_S)
+            time.sleep(PREPARE_EVERY_S)   # a round only makes what changed
 
 
 def prepare_questions(config):

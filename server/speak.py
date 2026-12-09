@@ -19,6 +19,7 @@ DEFAULT_VOICE = "en_GB-semaine-medium"   # four speakers; BMO is Poppy (young, B
 DEFAULT_SPEAKER = 3                      # 0 prudence, 1 spike, 2 obadiah, 3 poppy
 DEFAULT_PITCH = 1.0
 SENTENCE_GAP_MS = 150   # quiet kept between pieces played as one sound
+PIPER_NICE = 10         # Piper's CPU priority under whisper's (see LivePiper.start)
 QUIET_LEVEL = 300       # samples below this (of 32767) count as quiet at a piece's end
 
 
@@ -120,11 +121,16 @@ class LivePiper:
         self.lock = threading.Lock()
 
     def start(self):
+        import os
         import queue
         import threading
+        # Niced: answers made ahead run while whisper works out what someone
+        # said, and must not slow it (sims: whisper 1.7x slower without this).
+        # Costs answers nothing: whisper never runs while BMO answers.
         self.proc = subprocess.Popen([*self.args, "--output_dir", self.dir],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                                     stderr=subprocess.DEVNULL, text=True, bufsize=1,
+                                     preexec_fn=lambda: os.nice(PIPER_NICE))
         self.lines = queue.Queue()
         out, lines = self.proc.stdout, self.lines
 
@@ -230,6 +236,7 @@ class Speaker:
                 if not stopped:
                     wav = self._synth(part)
                     made += 1
+                    self.ready = {**self.ready, part: wav}   # usable at once
             if wav is not None:
                 ready[part] = wav
         # Swapped in whole (make() reads it from another thread). Cut short,
