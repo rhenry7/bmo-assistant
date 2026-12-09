@@ -413,6 +413,52 @@ class Ahead(unittest.TestCase):
         v.set("thinking")                  # someone asked BMO something: wait
         self.assertIsNone(p.once())
 
+    TRAIN = "At Classon Avenue: the G to Court Square in {} minutes, then 10; and to Church Avenue in 8 minutes."
+
+    def test_pieces(self):
+        import speak
+        self.assertEqual(speak.pieces(self.TRAIN.format(3)),
+                         ["At Classon Avenue:", "the G to Court Square in 3 minutes, then 10;",
+                          "and to Church Avenue in 8 minutes."])
+        self.assertEqual(speak.pieces("It's 5:05 PM. No rain."), ["It's 5:05 PM.", "No rain."])
+        self.assertEqual(speak.pieces("Saturday: rain, high 42. Sunday: dry."),
+                         ["Saturday: rain, high 42.", "Sunday: dry."])
+
+    def test_changed_minutes_still_start_at_once(self):
+        # Made ahead at "3 minutes"; asked a minute later, the answer says 2:
+        # its first piece is ready (no chirp), only the changed piece is made.
+        played = []
+        sp, made = self.speaker(played)
+        sp.prepare([self.TRAIN.format(3)])
+        made.clear()
+        sp(self.TRAIN.format(2), ack="chirp")
+        self.assertEqual(made, ["the G to Court Square in 2 minutes, then 10;"])
+        self.assertEqual(played[0], "wav:At Classon Avenue:")
+        self.assertNotIn("chirp", played)
+
+    def test_cut_short_keeps_what_is_ready_and_drops_the_rest(self):
+        sp, made = self.speaker([])
+        sp.prepare(["It's 45. Clear.", "The G in 9 minutes."])
+        made.clear()
+        calls = []
+        # Talk starts before anything new is made: the unchanged pieces stay
+        # ready (even after the missing one), the stale one is dropped.
+        sp.prepare(["The G in 8 minutes.", "It's 45. Clear."], pause=lambda: calls.append(1) or True)
+        self.assertEqual(made, [])
+        self.assertEqual(set(sp.ready), {"It's 45.", "Clear."})
+
+    def test_ready_swapped_while_speaking(self):
+        # prepare() replaces ready from its own thread; make() must not look
+        # twice (it used to: "in", then [] on the new dict -> KeyError).
+        sp, made = self.speaker([])
+
+        class Swaps(dict):
+            def __contains__(self, k):
+                sp.ready = {}
+                return True
+        sp.ready = Swaps({"Hi.": "wav:old"})
+        self.assertIn(sp.make("Hi."), ("wav:old", "wav:Hi."))
+
     def test_questions_from_config(self):
         qs = voice.prepare_questions({"subway": [{"route": "G"}], "buses": [{"route": "B38"}],
                                       "sports": [{"name": "knicks"}]})

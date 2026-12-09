@@ -334,5 +334,26 @@ class Preview(unittest.TestCase):
         self.assertEqual(len({b.ask("hey BMO", now)["answer"] for _ in range(5)}), 1)
 
 
+class LookupTime(unittest.TestCase):
+    """Claude then Wikipedia share one time budget (brain.LOOKUP_S)."""
+
+    def test_a_hanging_network_gives_up_within_the_budget(self):
+        import socket
+        from unittest import mock
+        clock = [0.0]
+        timeouts = []
+
+        def hang(req, timeout):            # every request waits its whole timeout
+            timeouts.append(timeout)
+            clock[0] += timeout
+            raise socket.timeout("timed out")
+        look = brain.Lookup({"brain": {"cloud": {"apiKey": "k", "timeout": 25}}}, log=lambda m: None)
+        with mock.patch.object(brain.urllib.request, "urlopen", hang), \
+                mock.patch.object(brain.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(look.answer("who wrote the hobbit"), "I can't reach the internet right now.")
+        self.assertLessEqual(clock[0], brain.LOOKUP_S)   # was 25 + 10 = 35 s here (up to 95 s)
+        self.assertEqual(timeouts[0], 25)                # Claude gets its own timeout first
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -191,6 +191,11 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
   - **Stable wording:** `Brain.say` keeps one wording per intent/case for 10 min (`WORDING_S`, a seeded random), so the prepared text matches word for word.
   - **Acknowledgment:** `chirp_wav()`, a soft two-note sound, plays while an answer's first sentence is being made, never when it's ready. Off with `voice.ack: false`; the prepare loop is off with `voice.prepare: false`.
   - 73 tests pass. On live data, the 6 questions gave 5 different answers (the next train and next G train are the same).
+  - **Pieces (later on 2026-12-09, simulated, not yet heard on the Pi):** `speak.pieces()` also cuts sentences after `: ` and `; ` (not a lead of one or two words), so "At Classon Avenue:" is its own, never-changing piece. It's always made ahead, so BMO starts at once while the changed minutes are made.
+    - Simulated hour (fake Piper timed from the Pi log, trains changing every minute): first-sound ready 72% → 95% (quiet room) and 58% → 89% (TV room); mean wait for the first sound 0.85 → 0.12 s and 1.26 → 0.27 s; Piper busy 27% → 23% of the time.
+    - The cost: in about 1 answer in 5, a ~0.15 s longer pause at a colon or semicolon. Listen for it on the Pi.
+    - Also fixed: `make()` could raise a KeyError (and say nothing) if `prepare()` swapped `ready` between its two reads. A cut-short round now drops pieces no answer says any more.
+    - Lookups (Claude, then Wikipedia) share one 30 s budget (`LOOKUP_S`, `brain.lookupS`). Before, they could take up to 3 × 25 + 2 × 10 s.
 - **2026-12-09: "Hey BMO" was often missed.** The log showed "background 0, speech needs 250" all day: the room (TV, a meeting) never dropped below `MIN_RMS`, and the detector only learned the background while it was quiet, so it never learned it.
   - So no pause was ever found, and all sound became back-to-back 10 s slices. Only the first 6 s of each was understood (`WAKE_LISTEN_S`), and "Hey," could land in one slice and the rest in the next. Whisper also wrote "Hey, PMO".
   - Fixes in `voice.py`:

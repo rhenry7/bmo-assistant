@@ -210,35 +210,35 @@ class Speaker:
                 self.live = None
 
     def has(self, text):
-        """Is [text]'s first sentence ready to play at once?"""
-        first = sentences(text)[0]
+        """Is [text]'s first piece ready to play at once?"""
+        first = pieces(text)[0]
         return first in self.cache or first in self.ready
 
     def prepare(self, texts, pause=lambda: False):
-        """Makes the sound of [texts] ahead of time, a sentence at a time, and
+        """Makes the sound of [texts] ahead of time, a piece at a time, and
         keeps only those (older ones are dropped). Stops early when [pause]()
-        says someone is talking to BMO. Returns how many sentences it made."""
-        wanted = list(dict.fromkeys(p for t in texts for p in sentences(t)))
-        ready, made = {}, 0
+        says someone is talking to BMO. Returns how many pieces it made."""
+        wanted = list(dict.fromkeys(p for t in texts for p in pieces(t)))
+        old = self.ready
+        ready, made, stopped = {}, 0, False
         for part in wanted:
-            wav = self.cache.get(part) or self.ready.get(part)
-            if wav is None:
-                if pause():
-                    break
-                wav = self._synth(part)
-                made += 1
-            ready[part] = wav
-        else:
-            self.ready = ready
-            return made
-        self.ready = {**self.ready, **ready}  # cut short: keep what's done
+            wav = self.cache.get(part) or old.get(part)
+            if wav is None and not stopped:
+                stopped = pause()
+                if not stopped:
+                    wav = self._synth(part)
+                    made += 1
+            if wav is not None:
+                ready[part] = wav
+        # Swapped in whole (make() reads it from another thread). Cut short,
+        # it keeps what's done; old pieces no answer says now are dropped.
+        self.ready = ready
         return made
 
     def make(self, text):
-        if text in self.cache:
-            return self.cache[text]
-        if text in self.ready:
-            return self.ready[text]
+        wav = self.cache.get(text) or self.ready.get(text)   # one read each: ready is swapped by prepare
+        if wav is not None:
+            return wav
         wav = self._synth(text)
         if len(self.cache) >= 40:
             self.cache.pop(next(iter(self.cache)))
@@ -264,7 +264,7 @@ class Speaker:
         sound to play while the first sentence is being made (not when it's
         ready already), so you know BMO heard you."""
         from concurrent.futures import ThreadPoolExecutor
-        parts = sentences(text)
+        parts = pieces(text)
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 started = time.time()
@@ -292,6 +292,28 @@ def sentences(text):
     import re
     parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+(?=[A-Z])", text.strip()) if p.strip()]
     return parts or [text]
+
+
+def pieces(text):
+    """What BMO makes the sound of at a time: its sentences, also cut after a
+    colon or semicolon (where the voice pauses anyway). "At Classon Avenue:
+    the G to Court Square in 3 minutes, then 10; and to Church Avenue in 8
+    minutes." → 3 pieces: the first never changes, so it's made ahead and BMO
+    starts talking at once while the minutes (which change every minute) are
+    made; and a smaller piece is made sooner. "5:05" isn't cut, and neither
+    is a lead of one or two words ("Saturday: ..."), which would play long
+    before the rest is made and leave a gap."""
+    import re
+    out = []
+    for s in sentences(text):
+        cuts = re.split(r"(?<=[;:])\s+(?=[A-Za-z])", s)
+        out.append(cuts[0])
+        for c in cuts[1:]:
+            if len(out[-1].split()) < 3 and out[-1][-1] in ";:":
+                out[-1] += " " + c
+            else:
+                out.append(c)
+    return [c for c in out if c.strip()] or [text]
 
 
 def main():

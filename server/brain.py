@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 INTENTS_PATH = ROOT / "data" / "intents.json"
 
 FOLLOWUP_S = 60                # how long BMO remembers the last question
+LOOKUP_S = 30                  # the most a lookup (Claude, then Wikipedia) may take, all told
 WORDING_S = 600                # answers with several wordings keep one this long (see say)
 PREVIEW_DOMAINS = ("weather", "transit", "sports")  # preview: answers from the board's own data
 STALE_MIN = {"weather": 60, "subway": 2, "buses": 2, "sports": 5, "standings": 12 * 60}
@@ -1731,9 +1732,15 @@ class Lookup:
 
     def answer(self, question):
         offline = False
+        # One budget for the whole lookup: each Claude request (and its
+        # continuations) and the two Wikipedia requests get what's left, so
+        # BMO never "thinks" for minutes on a bad connection (was up to
+        # 3 x 25 s + 2 x 10 s).
+        end = time.monotonic() + self.cfg.get("lookupS", LOOKUP_S)
+        left = lambda: end - time.monotonic()  # noqa: E731
         if self.cloud_ready():
             try:
-                text = self.ask_claude(question)
+                text = self.ask_claude(question, left)
                 if text:
                     return text
             except OSError as e:
@@ -1741,9 +1748,9 @@ class Lookup:
                 self.log(f"brain: cloud failed: {e}")
             except Exception as e:  # noqa: BLE001 - any failure falls back to Wikipedia
                 self.log(f"brain: cloud failed: {e}")
-        if self.cfg.get("wikipedia", True):
+        if self.cfg.get("wikipedia", True) and left() >= 1:
             try:
-                text = self.ask_wikipedia(question)
+                text = self.ask_wikipedia(question, left)
                 if text:
                     return text
             except urllib.error.HTTPError as e:
@@ -1755,7 +1762,7 @@ class Lookup:
 
     # Claude over plain HTTPS: the Pi's Python (3.9, 32-bit) can't run the
     # current Anthropic SDK, and this is one request.
-    def ask_claude(self, question):
+    def ask_claude(self, question, left=lambda: LOOKUP_S):
         now = datetime.now()
         body = {
             "model": self.cloud.get("model", "claude-haiku-5-5"),
@@ -1775,9 +1782,11 @@ class Lookup:
         headers = {"content-type": "application/json", "x-api-key": self.cloud["apiKey"],
                    "anthropic-version": "2026-10-21"}
         for _ in range(3):   # a long web search can pause; send it back to continue
+            if left() < 1:
+                return None
             req = urllib.request.Request("https://api.anthropic.com/v1/messages",
                                          data=json.dumps(body).encode(), headers=headers)
-            with urllib.request.urlopen(req, timeout=self.cloud.get("timeout", 25)) as r:
+            with urllib.request.urlopen(req, timeout=min(self.cloud.get("timeout", 25), left())) as r:
                 msg = json.loads(r.read())
             if msg.get("stop_reason") == "pause_turn":
                 body["messages"] = body["messages"][:1] + [{"role": "assistant", "content": msg["content"]}]
@@ -1789,7 +1798,7 @@ class Lookup:
             return re.sub(r"\s+", " ", text).strip() or None
         return None
 
-    def ask_wikipedia(self, question):
+    def ask_wikipedia(self, question, left=lambda: LOOKUP_S):
         q = clean(question)
         topic = re.sub(r"^(tell me about|who (is|was|were|are)|what (is|was|are|were)( a| an| the)?|what's( a| an)?|"
                        r"where (is|was)|when (is|was|were|did)|how (tall|big|far|old|long|high|deep) (is|was|are)|"
@@ -1797,12 +1806,13 @@ class Lookup:
         topic = re.sub(r"\b(built|made|born|founded|invented|discovered|created|written|from|located)\b$", "", topic).strip()
         search = urllib.parse.urlencode({"action": "query", "list": "search", "srsearch": topic or q,
                                          "srlimit": 1, "format": "json", "utf8": 1})
-        hits = json.loads(fetch(f"https://en.wikipedia.org/w/api.php?{search}"))["query"]["search"]
+        hits = json.loads(fetch(f"https://en.wikipedia.org/w/api.php?{search}",
+                                timeout=min(10, max(1, left()))))["query"]["search"]
         if not hits:
             return None
         title = hits[0]["title"]
         page = json.loads(fetch("https://en.wikipedia.org/api/rest_v1/page/summary/" +
-                                urllib.parse.quote(title.replace(" ", "_"))))
+                                urllib.parse.quote(title.replace(" ", "_")), timeout=min(10, max(1, left()))))
         if page.get("type") == "disambiguation":
             return None
         extract = page.get("extract") or ""
