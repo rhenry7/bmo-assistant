@@ -369,7 +369,8 @@ function tapSettings(x, y) {
 // for 160 ms every 4 s.
 
 const FACE_BG = "#bdffcb"; // the pictures' background, for the screen's edges
-const picture = (name) => Object.assign(new Image(), { src: `faces/${name}.png` });
+// wake(): repaint as soon as a picture arrives.
+const picture = (name) => Object.assign(new Image(), { onload: () => wake(), src: `faces/${name}.png` });
 const FACE = picture("face");             // BMO's resting smile
 const FACE_BLINK = picture("face-blink");
 const SLEEPY = picture("sleepy");          // resting face with "restFace": "sleepy"
@@ -395,7 +396,11 @@ async function pollVoice() {
   }
   try {
     const res = await fetch("/api/voice", { cache: "no-store" });
-    if (res.ok) voice = await res.json();
+    if (res.ok) {
+      const was = voice.state;
+      voice = await res.json();
+      if (voice.state !== was) wake();
+    }
   } catch (_) {
     // Server restarting: keep the last state.
   }
@@ -481,6 +486,7 @@ function go(dir) {
   const to = (((page + dir) % PAGES.length) + PAGES.length) % PAGES.length;
   if (to === page) return;
   slide = { from: page, to, dir: Math.sign(dir), start: performance.now() };
+  wake();
 }
 
 let painted = "", paintedAt = 0;  // what's on the screen, and when it was painted
@@ -504,17 +510,21 @@ function render(t) {
     painted = "";
     drawHold(screen.ctx);
   } else {
-    // Only paint when the picture changes (and once a second regardless):
-    // painting every frame keeps a core busy that whisper could use.
+    // Only paint when the picture changes (LED pages: also once a second
+    // regardless): painting every frame keeps a core busy that whisper could use.
     drawPage(frame, page);
-    const img = page === FACE_PAGE ? faceFrame() : null;
+    const face = page === FACE_PAGE;
+    const img = face ? faceFrame() : null;
     const held = holdStart === null ? -1 : Math.floor((Date.now() - holdStart) / 50);
-    const look = [page, screen.dim, held, img ? img.src : frame.cells.join()].join("|");
-    if (look !== painted || t - paintedAt > 1000) {
+    // The face's look includes whether its picture has loaded, so it's
+    // repainted once it arrives (no need for the once-a-second repaint).
+    const look = [page, screen.dim, held, img ? img.src + img.complete : frame.cells.join()].join("|");
+    if (look !== painted || (!face && t - paintedAt > 1000)) {
       painted = look;
       paintedAt = t;
-      screen.paint(frame);
-      if (page === FACE_PAGE) drawFace(screen.ctx, 0, screen.dim, img);
+      // The face covers the whole canvas, so the LED dots under it are skipped.
+      if (face) drawFace(screen.ctx, 0, screen.dim, img);
+      else screen.paint(frame);
       drawHold(screen.ctx);
     }
   }
@@ -529,14 +539,52 @@ function render(t) {
   if (voiceActive() && !slide && page !== FACE_PAGE && !shuttingDown) go(-page);
 }
 
-// ~30 fps is plenty for dots, and easier on the Pi.
+// ~30 fps is plenty for dots, and easier on the Pi. While BMO's face just
+// rests (or listens/thinks: a new picture every 500 ms), nothing moves
+// between its picture changes, so the loop sleeps until the next one instead
+// of waking 60 times a second: that CPU goes to whisper. Anything that changes
+// the picture sooner (a touch, BMO's state, new data) wakes it (wake()).
 let lastFrame = 0;
-function loop(t) {
-  if (t - lastFrame > 33) {
+let sleeping = null; // the timer while the loop sleeps
+
+/** How long the picture stays as it is, in ms (0: animating, keep drawing). */
+function stillFor(now = Date.now()) {
+  if (slide || holdStart !== null || page !== FACE_PAGE || voice.state === "speaking") return 0;
+  const img = faceFrame(now);
+  if (!img || !img.complete) return 0;
+  let ms = 1000; // at least once a second: auto-advance and the like
+  if (voice.state === "listening") ms = LISTEN_MS - (now % LISTEN_MS);
+  else if (voice.state === "thinking") ms = THINK_MS - (now % THINK_MS);
+  else if (state?.restFace !== "sleepy") {
+    const p = now % BLINK_EVERY_MS, closeAt = BLINK_EVERY_MS - BLINK_MS;
+    ms = p < closeAt ? closeAt - p : BLINK_EVERY_MS - p;
+  }
+  return Math.min(ms, 1000);
+}
+
+function loop(t, woken = false) {
+  sleeping = null;
+  if (woken || t - lastFrame > 33) {
     lastFrame = t;
     render(t);
   }
-  requestAnimationFrame(loop);
+  const ms = stillFor();
+  if (ms > 0) {
+    sleeping = setTimeout(() => {
+      sleeping = null;
+      requestAnimationFrame((t2) => loop(t2, true));
+    }, ms + 1);
+  } else {
+    requestAnimationFrame((t2) => loop(t2));
+  }
+}
+
+/** Draws now if the loop is sleeping (something changed). */
+function wake() {
+  if (sleeping === null) return;
+  clearTimeout(sleeping);
+  sleeping = null;
+  requestAnimationFrame((t) => loop(t, true));
 }
 
 // Swipe left / right to change page; a tap goes to the next one.
@@ -573,6 +621,7 @@ canvas.addEventListener("pointerdown", (e) => {
   downY = e.clientY;
   holdStart = Date.now();
   holdTimer = setTimeout(exitToDesktop, HOLD_TO_EXIT_MS);
+  wake();
 });
 canvas.addEventListener("pointermove", (e) => {
   if (holdStart !== null && downX !== null && Math.abs(e.clientX - downX) > 30) endHold(); // a swipe
@@ -616,6 +665,7 @@ function nightDim() {
   const h = new Date().getHours();
   const n = state?.nightDim || { from: 23, to: 6 };
   screen.dim = h >= n.from || h < n.to ? 0.5 : 1;
+  wake();
 }
 
 // Upside down ("flip": true in config.json, or ?flip): for a screen mounted
@@ -640,8 +690,8 @@ if (params.has("page")) {
 }
 window.addEventListener("resize", fitPreview);
 fitPreview();
-refresh().then(() => { fitPreview(); requestAnimationFrame(loop); });
-setInterval(() => refresh().then(fitPreview), REFRESH_MS);
+refresh().then(() => { fitPreview(); requestAnimationFrame((t) => loop(t)); });
+setInterval(() => refresh().then(() => { fitPreview(); wake(); }), REFRESH_MS);
 setInterval(nightDim, 60_000);
 setInterval(pollVoice, 400);
 nightDim();

@@ -29,6 +29,13 @@ LOG=$APP/firstrun-log.txt
   cp "$APP/pi/bmo-logs.service" "$APP/pi/bmo-logs.timer" /etc/systemd/system/
   systemctl enable transit-display.service transit-display-status.service bmo-voice-setup.service bmo-audio.service bmo-logs.timer
 
+  # When the CPU is busy, BMO's ears and voice (whisper and Piper, run by
+  # transit-display.service in system.slice) come before the desktop and the
+  # board's browser (user.slice): half the default share. Only matters while
+  # both want the CPU; an idle share is never wasted.
+  mkdir -p /etc/systemd/system/user.slice.d
+  printf '[Slice]\nCPUWeight=50\n' > /etc/systemd/system/user.slice.d/50-bmo-cpu.conf
+
   # The board's Shut down button (settings page): let the desktop user shut
   # the Pi down without a password. Checked with visudo before it's put in place.
   echo "$USER_NAME ALL=(root) NOPASSWD: /sbin/shutdown, /usr/sbin/shutdown" > /tmp/bmo-shutdown

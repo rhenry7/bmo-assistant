@@ -17,7 +17,8 @@ PI=${PI:-$USER@raspberrypi.local}
 APP=/boot/transit-display        # a link to /boot/firmware/transit-display on Bookworm
 # The key install-to-card.sh made and put on the card (pi/firstrun.sh installs it).
 KEY=$HOME/.ssh/bmo_pi
-SSH_OPTS="-i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new"
+# ServerAlive: give up (instead of hanging) if the Pi drops off Wi-Fi mid-copy.
+SSH_OPTS="-i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=5 -o ServerAliveCountMax=3"
 SSH=(ssh $SSH_OPTS)
 
 "${SSH[@]}" "$PI" true 2>/dev/null || {
@@ -35,6 +36,15 @@ fi
 
 "${SSH[@]}" "$PI" "sudo -n true && command -v rsync >/dev/null" || {
   echo "The Pi needs rsync and password-free sudo for $PI (run: sudo apt install -y rsync)."
+  exit 1
+}
+
+# The board's folder on the card must be there: if the card lost it (as on
+# 2026-12-09) or the link is missing, rsync would make a new folder on the
+# Pi's own disk instead, and nothing on the card would change.
+"${SSH[@]}" "$PI" "test -d $APP/pi && test -d $APP/server" || {
+  echo "$APP isn't the board's folder on the Pi (missing, or the card lost it)."
+  echo "Put the card in the Mac and run ./scripts/install-to-card.sh instead."
   exit 1
 }
 
@@ -67,6 +77,20 @@ echo "Restarting the board..."
 "${SSH[@]}" "$PI" "sudo systemctl restart transit-display.service"
 # Reopen the full-screen page so it loads the new files (kiosk.sh waits for
 # the board's service to answer first).
-"${SSH[@]}" "$PI" 'pkill -f "chromium.*127.0.0.1:8080" || true; sleep 1
-  DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority setsid nohup bash '"$APP"'/pi/kiosk.sh >/dev/null 2>&1 < /dev/null &'
+# The pattern only matches a process whose program is Chromium (like the
+# board's /api/exit-kiosk). A looser one ("chromium.*8080") also matches this
+# very command's shell on the Pi (Linux pkill doesn't skip its parent), which
+# killed it before the page was reopened. Then wait for Chromium to quit: a new
+# one started while the old one is closing hands its window to the old one.
+"${SSH[@]}" "$PI" 'K="^[^ ]*chromium[^ ]* .*--kiosk"
+  pkill -f "$K"
+  for _ in $(seq 20); do pgrep -f "$K" >/dev/null || break; sleep 0.5; done
+  pkill -9 -f "$K"
+  export DISPLAY=:0 XAUTHORITY=$HOME/.Xauthority
+  # A Wayland desktop (Pi OS default; firstrun.sh switches it to X11).
+  if [ -S "/run/user/$(id -u)/wayland-0" ]; then
+    export WAYLAND_DISPLAY=wayland-0 XDG_RUNTIME_DIR=/run/user/$(id -u)
+  fi
+  setsid nohup bash '"$APP"'/pi/kiosk.sh >/dev/null 2>&1 < /dev/null &
+  exit 0'
 echo "Done."

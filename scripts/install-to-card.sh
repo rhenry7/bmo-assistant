@@ -19,7 +19,10 @@ export COPYFILE_DISABLE=1   # no macOS ._ files on the card
 # the FAT partition).
 touch "$CARD/.metadata_never_index"
 mkdir -p "$CARD/transit-display"
-rsync -r --delete --exclude '__pycache__' --exclude '.DS_Store' --exclude 'wpa_supplicant.conf' \
+# -t and --modify-window: only changed files are written (FAT keeps times to
+# 2 s); without them every file was rewritten on each install. Fewer writes
+# to the FAT partition = less to lose if the power goes.
+rsync -rt --modify-window=2 --delete --exclude '__pycache__' --exclude '.DS_Store' --exclude 'wpa_supplicant.conf' \
   web server pi vendor data sounds "$CARD/transit-display/"
 cp config.json "$CARD/transit-display/config.json"
 

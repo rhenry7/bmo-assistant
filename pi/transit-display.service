@@ -1,7 +1,10 @@
 [Unit]
 Description=Transit Display (board + live data)
-After=network-online.target
-Wants=network-online.target
+# Not network-online.target: BMO's face, typed questions and the voice don't
+# need the internet, so the board starts without waiting for Wi-Fi (up to a
+# minute or more without it). The live data retries every few seconds until
+# the network is up (display_server.py's every()).
+After=network.target sound.target
 
 [Service]
 User=__USER__

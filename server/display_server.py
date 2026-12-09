@@ -344,8 +344,10 @@ def _round(x):
 def _int(x):
     return None if x is None else int(x)
 
-# After a failure (e.g. Wi-Fi not up yet at boot), try again this soon
-# instead of waiting the source's normal interval.
+# After a failure (e.g. Wi-Fi not up yet at boot: the board starts without
+# waiting for it), try again soon instead of waiting the source's normal
+# interval: after 5 s, then 10, 20, and every 30 s while it keeps failing.
+FIRST_RETRY_SECONDS = 5
 RETRY_SECONDS = 30
 
 
@@ -383,16 +385,19 @@ def summarize_game(e, team_id):
 def every(seconds, fn, name):
     """Runs [fn] now and then every [seconds], forever; retries failures sooner."""
     def loop():
+        retry = FIRST_RETRY_SECONDS
         while True:
             try:
                 fn()
                 ERRORS.pop(name, None)
                 FETCHED[name] = int(time.time() * 1000)
                 wait = seconds
+                retry = FIRST_RETRY_SECONDS
             except Exception as e:
                 print(f"{name} failed: {e}", flush=True)
                 ERRORS[name] = f"{type(e).__name__}: {e}"[:200]
-                wait = min(seconds, RETRY_SECONDS)
+                wait = min(seconds, retry)
+                retry = min(retry * 2, RETRY_SECONDS)
             time.sleep(wait)
     threading.Thread(target=loop, daemon=True, name=name).start()
 
