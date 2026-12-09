@@ -1,7 +1,7 @@
 #!/bin/bash
-# Copies the board onto a Raspberry Pi OS (Bullseye) SD card mounted on a Mac
-# as "bootfs", sets up the one-time first boot (see pi/firstrun.sh), and
-# ejects it. Safe to re-run: it only updates files and adds the first-boot
+# Copies the board onto a Raspberry Pi OS SD card (Bullseye, or 64-bit
+# Bookworm) mounted on a Mac as "bootfs", sets up the one-time first boot
+# (see pi/firstrun.sh), and ejects it. Safe to re-run: it only updates files and adds the first-boot
 # step once; the original cmdline.txt is kept as cmdline.txt.before-transit-display.
 #
 #   ./scripts/install-to-card.sh            # full install (first time)
@@ -15,10 +15,24 @@ CARD=/Volumes/bootfs
 [ -d vendor ] || ./scripts/vendor.sh
 
 export COPYFILE_DISABLE=1   # no macOS ._ files on the card
+# Keep Spotlight from writing its index onto the card (less to go wrong on
+# the FAT partition).
+touch "$CARD/.metadata_never_index"
 mkdir -p "$CARD/transit-display"
 rsync -r --delete --exclude '__pycache__' --exclude '.DS_Store' --exclude 'wpa_supplicant.conf' \
   web server pi vendor data sounds "$CARD/transit-display/"
 cp config.json "$CARD/transit-display/config.json"
+
+# A key just for BMO, so scripts/deploy.sh can send changes over Wi-Fi without
+# a password. Its public half goes on the card; pi/firstrun.sh installs it
+# (and turns SSH on) at the next first boot.
+KEY=$HOME/.ssh/bmo_pi
+if [ ! -f "$KEY" ]; then
+  mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+  ssh-keygen -q -t ed25519 -N "" -C "bmo-deploy" -f "$KEY"
+  echo "Made the deploy key $KEY."
+fi
+cp "$KEY.pub" "$CARD/transit-display/authorized_keys"
 
 # An audio HAT ("audioHat": "wm8960" in config.json): its driver is switched on
 # in config.txt (read at boot), once.
@@ -37,20 +51,37 @@ dtoverlay=wm8960-soundcard
 fi
 
 if [ "${1:-}" != "--update" ]; then
-  # A fresh card from Raspberry Pi Imager has its own first-boot script (your
-  # username, password and Wi-Fi). Ours would replace it, so boot the Pi once first.
+  # The Pi sees this partition as /boot on Bullseye, /boot/firmware on
+  # Bookworm (whose card has the Pi 5's kernel_2712.img).
+  PI_BOOT=/boot
+  [ -f "$CARD/kernel_2712.img" ] && PI_BOOT=/boot/firmware
+  echo "Pi OS boot folder: $PI_BOOT"
   if [ -f "$CARD/firstrun.sh" ] && ! grep -q "transit-display" "$CARD/firstrun.sh"; then
-    echo "This card still has Raspberry Pi Imager's first-boot setup (user, Wi-Fi)."
-    echo "Put it in the Pi, let it start up to the desktop once, then run this again."
-    exit 1
+    # A fresh card from Raspberry Pi Imager: its first-boot script sets up
+    # your user and Wi-Fi. Run ours from inside it, before it cleans up.
+    awk -v boot="$PI_BOOT" '
+      !done && /^rm -f .*firstrun\.sh/ {
+        print "# Transit Display / BMO setup (added by install-to-card.sh)"
+        print "bash " boot "/transit-display/pi/firstrun.sh --chained"
+        done = 1
+      }
+      { print }
+      END { if (!done) exit 1 }' "$CARD/firstrun.sh" > "$CARD/firstrun.sh.new" \
+      || { rm -f "$CARD/firstrun.sh.new"; echo "Couldn't find the end of Imager's first-boot script; nothing changed."; exit 1; }
+    mv "$CARD/firstrun.sh.new" "$CARD/firstrun.sh"
+    echo "Added the board's setup to Imager's first-boot script."
+  elif [ -f "$CARD/firstrun.sh" ]; then
+    echo "First-boot setup already in place."
+  else
+    # A card that has already started up once: our own first boot.
+    cp pi/firstrun.sh "$CARD/firstrun.sh"
+    [ -f "$CARD/cmdline.txt.before-transit-display" ] || cp "$CARD/cmdline.txt" "$CARD/cmdline.txt.before-transit-display"
+    if ! grep -q 'systemd.run=' "$CARD/cmdline.txt"; then
+      printf '%s systemd.run=%s/firstrun.sh systemd.run_success_action=reboot systemd.unit=kernel-command-line.target\n' \
+        "$(tr -d '\n' < "$CARD/cmdline.txt")" "$PI_BOOT" > "$CARD/cmdline.txt"
+    fi
   fi
-  cp pi/firstrun.sh "$CARD/firstrun.sh"
-  [ -f "$CARD/cmdline.txt.before-transit-display" ] || cp "$CARD/cmdline.txt" "$CARD/cmdline.txt.before-transit-display"
-  if ! grep -q 'systemd.run=' "$CARD/cmdline.txt"; then
-    printf '%s systemd.run=/boot/firstrun.sh systemd.run_success_action=reboot systemd.unit=kernel-command-line.target\n' \
-      "$(tr -d '\n' < "$CARD/cmdline.txt")" > "$CARD/cmdline.txt"
-  fi
-  if [ ! -f "$CARD/wpa_supplicant.conf" ]; then
+  if [ ! -f "$CARD/wpa_supplicant.conf" ] && [ "$PI_BOOT" = /boot ] && ! grep -q 'imager_custom set_wlan\|wpa_supplicant' "$CARD/firstrun.sh"; then
     echo "Tip: for Wi-Fi, copy pi/wpa_supplicant.conf to $CARD/ and fill in your network (keep the quotes)."
   fi
 fi

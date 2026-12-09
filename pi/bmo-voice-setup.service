@@ -13,8 +13,8 @@ Restart=on-failure
 RestartSec=60
 Nice=10
 ExecStart=/bin/bash /boot/transit-display/pi/setup-voice.sh
-StandardOutput=append:/boot/transit-display/voice-setup-log.txt
-StandardError=append:/boot/transit-display/voice-setup-log.txt
+StandardOutput=append:/var/log/bmo-voice-setup.log
+StandardError=append:/var/log/bmo-voice-setup.log
 
 [Install]
 WantedBy=multi-user.target

@@ -16,3 +16,4 @@ status.txt
 # Local whisper.cpp build + models for testing BMO's ears on a laptop (pi/setup-voice.sh)
 voice/
 bmo-log.txt
+backups/

@@ -1,0 +1,60 @@
+{
+  "about": "How 'Hey BMO' can come out of whisper (speech to text). server/voice.py builds its wake check from this file. Every spelling here also matches with letters stretched ('bmoooo', 'heyyy'), with spaces, dots or dashes between letters ('B. M. O.', 'Bee-mo'), joined to the greeting ('heybmo'), with any capitals, and with a trailing h, e or w ('bmoh', 'bemoe'). So list each sound once, in its plainest spelling. Add what bmo-log.txt shows BMO missing ('voice: heard ...'), then add it to examples.wake too; tests/test_voice.py checks every example.",
+
+  "greetings": ["hey", "hay", "hei", "heya", "hi", "hai", "ok", "okay", "yo", "hello", "oi"],
+  "weakGreetings": ["a", "ay", "eh", "he", "e"],
+  "names": ["bmo", "bemo", "beamo", "bimo", "bmoe", "bimoe", "beimo", "bemu", "bmu", "bemio", "bmio"],
+  "soundalikes": ["pmo", "vmo", "dmo", "demo", "pemo", "vemo", "vimo", "pimo", "emo", "bemol", "beymo", "bymo"],
+
+  "rules": {
+    "greetings": "Any of these, then a name or a soundalike: 'Hey BMO', 'Hi Beemo', 'OK PMO'. Also mid-sentence ('...so anyway hey BMO, what's the weather').",
+    "weakGreetings": "Short sounds whisper writes for a mumbled 'hey'. Only with a name (not a soundalike), and only at the start of a sentence: 'A BMO, what's the weather?'.",
+    "names": "Spellings that can only mean BMO. They also wake BMO with no greeting, at the start of a sentence: 'BMO, what's the weather?'.",
+    "soundalikes": "Mishearings that could be other words ('demo', 'emo'). Only after a real greeting: 'Hey demo' wakes BMO, 'the demo is at 3' doesn't.",
+    "left out": "'elmo' and 'nemo' (TV shows say 'hey Elmo'), 'b' or 'mo' alone (too short), 'imo' (matches \"Hey, I'm o...\")."
+  },
+
+  "examples": {
+    "wake": [
+      "Hey BMO, what's the weather?",
+      "hey b.m.o. what's the weather?",
+      "Hey Beemo what's the weather?",
+      "Hey, BMO. What's the weather?",
+      "Hi Bemo, what's the weather?",
+      "OK BMO what's the weather?",
+      "A BMO, what's the weather?",
+      "Hey, PMO, what's the weather?",
+      "Hey Bee-mo, what's the weather?",
+      "Hey bmoooh, what's the weather?",
+      "Heyyy BMOOO, what's the weather?",
+      "HeyBMO, what's the weather?",
+      "Hey B M O, what's the weather?",
+      "Hey Beam-o, what's the weather?",
+      "Hey Bee Moe, what's the weather?",
+      "Hey demo, what's the weather?",
+      "Hey Vemo, what's the weather?",
+      "Yo BMO, what's the weather?",
+      "Hello Beemo, what's the weather?",
+      "BMO, what's the weather?",
+      "Beemo, what's the weather?",
+      "Eh BMO, what's the weather?"
+    ],
+    "notWake": [
+      "What's the weather?",
+      "hey bob",
+      "they bmo",
+      "",
+      "The BMO account",
+      "Hey, PM, the meeting",
+      "hey pmos",
+      "The demo is at three.",
+      "A demo of the product.",
+      "Hey Elmo, let's count!",
+      "Hey, more coffee?",
+      "Okay, I mean it.",
+      "Hey Bob, want some?",
+      "Emotional stuff, hey.",
+      "Hey Emma, what's up?"
+    ]
+  }
+}

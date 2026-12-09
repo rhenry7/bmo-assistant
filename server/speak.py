@@ -196,6 +196,7 @@ class Speaker:
         self.effect = effect
         self.live = LivePiper(cmd, model, pitch, speaker, log) if is_piper_binary(cmd) else None
         self.cache = {}  # the last few things said, ready to say again at once
+        self.ready = {}  # answers made ahead of time (prepare), replaced each round
 
     def warm_up(self):
         """Loads the voice now, so the first answer doesn't wait for it."""
@@ -208,9 +209,43 @@ class Speaker:
                 self.log(f"voice: keeping Piper running didn't work ({e}); starting it per sentence")
                 self.live = None
 
+    def has(self, text):
+        """Is [text]'s first sentence ready to play at once?"""
+        first = sentences(text)[0]
+        return first in self.cache or first in self.ready
+
+    def prepare(self, texts, pause=lambda: False):
+        """Makes the sound of [texts] ahead of time, a sentence at a time, and
+        keeps only those (older ones are dropped). Stops early when [pause]()
+        says someone is talking to BMO. Returns how many sentences it made."""
+        wanted = list(dict.fromkeys(p for t in texts for p in sentences(t)))
+        ready, made = {}, 0
+        for part in wanted:
+            wav = self.cache.get(part) or self.ready.get(part)
+            if wav is None:
+                if pause():
+                    break
+                wav = self._synth(part)
+                made += 1
+            ready[part] = wav
+        else:
+            self.ready = ready
+            return made
+        self.ready = {**self.ready, **ready}  # cut short: keep what's done
+        return made
+
     def make(self, text):
         if text in self.cache:
             return self.cache[text]
+        if text in self.ready:
+            return self.ready[text]
+        wav = self._synth(text)
+        if len(self.cache) >= 40:
+            self.cache.pop(next(iter(self.cache)))
+        self.cache[text] = wav
+        return wav
+
+    def _synth(self, text):
         wav = None
         if self.live:
             try:
@@ -220,21 +255,23 @@ class Speaker:
                 self.log(f"voice: {e}; making this one the slow way")
         if wav is None:
             wav = synthesize(self.cmd, self.model, text, self.pitch, self.speaker, self.effect)
-        if len(self.cache) >= 40:
-            self.cache.pop(next(iter(self.cache)))
-        self.cache[text] = wav
         return wav
 
-    def __call__(self, text, on_start=None):
+    def __call__(self, text, on_start=None, ack=None):
         """Says [text] a sentence at a time (the next one is made while this one
         plays, so BMO starts talking sooner); returns once it's finished.
-        [on_start] is called just before the first sound plays."""
+        [on_start] is called just before the first sound plays. [ack]: a short
+        sound to play while the first sentence is being made (not when it's
+        ready already), so you know BMO heard you."""
         from concurrent.futures import ThreadPoolExecutor
         parts = sentences(text)
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 started = time.time()
+                waiting = ack is not None and not self.has(text)
                 nxt = pool.submit(self.make, parts[0])
+                if waiting:
+                    self.play(ack)
                 for i in range(len(parts)):
                     wav = nxt.result()
                     if i == 0:

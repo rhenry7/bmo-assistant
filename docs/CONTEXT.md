@@ -8,7 +8,8 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
 - **Hardware:**
   - Raspberry Pi 4 (4 GB).
   - Waveshare 10.1" 1024×600 touchscreen.
-  - The card runs **32-bit Raspbian Bullseye** (2023-05-03 image; boot partition `/boot`, mounts on the Mac as `/Volumes/bootfs`).
+  - The card runs **64-bit Raspberry Pi OS Bookworm** (2026-12-05 image, flashed 2026-12-08; boot partition `/boot/firmware`, linked as `/boot/transit-display` by firstrun; mounts on the Mac as `/Volumes/bootfs`). Before that it was 32-bit Bullseye (2023-05-03); its BMO files are backed up in `backups/card-bullseye-2026-12-08/`.
+  - First boot: `firstrun.sh` on the card sets the user, Wi-Fi (NetworkManager), keymap and time zone, then runs `pi/firstrun.sh --chained` (added by `install-to-card.sh`), which switches the desktop to X11 and turns off screen blanking.
 - **Pages:**
   - 0 BMO face (blinking).
   - 1 transit.
@@ -54,7 +55,7 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
 6. **Reflash the Pi to 64-bit Raspberry Pi OS**: about 1.5–2× faster local models and official Ollama/llama.cpp builds. It makes things faster, not smarter. Boot the current card once first to confirm the face and board work.
 
 ### What was built (2026-12-07)
-- **Steps 1–5 are done**, tested on the Mac with live data, and copied to the SD card. Step 6 (64-bit reflash and local model comparison) was not started.
+- **Steps 1–5 are done**, tested on the Mac with live data, and copied to the SD card. Step 6: the 64-bit reflash was done on 2026-12-08 (not yet booted); the local model comparison was not started.
 - **Data feeds** (`display_server.py`):
   - 7-day forecast plus yesterday, sunrise/sunset, wind and "feels like"; the rain-hour scan is limited to today.
   - ESPN standings for both teams (`fetch_standings`, every 30 min).
@@ -183,6 +184,39 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
   - **`walkMin` isn't set** in `config.json` yet. Until it is, "when should I leave" asks for it.
 - Earlier: a full install was written on 2026-11-30 but never confirmed on the Pi.
   - If something's wrong, read `bootfs/transit-display/status.txt` and `firstrun-log.txt` from the card.
+- **2026-12-09: faster answers (not yet tried on the Pi).** The data was already cached: background fetches every 30 s to 30 min, and answers never wait on the network. The slow part was Piper making the sound (0.9–3.2 s).
+  - **Answers ready ahead** (`voice.Prepare`, every 15 s):
+    - `brain.preview()` works out the answers to `prepare_questions(config)`: weather, next train, each subway route, bus and team (or `voice.prepare` as a list). It uses only weather, transit and sports data, never a lookup, and doesn't touch the follow-up context, `last_answer` or the log.
+    - `Speaker.prepare()` makes only the sentences that changed and keeps them in `Speaker.ready`. It steps aside while someone is talking to BMO.
+  - **Stable wording:** `Brain.say` keeps one wording per intent/case for 10 min (`WORDING_S`, a seeded random), so the prepared text matches word for word.
+  - **Acknowledgment:** `chirp_wav()`, a soft two-note sound, plays while an answer's first sentence is being made, never when it's ready. Off with `voice.ack: false`; the prepare loop is off with `voice.prepare: false`.
+  - 73 tests pass. On live data, the 6 questions gave 5 different answers (the next train and next G train are the same).
+- **2026-12-09: "Hey BMO" was often missed.** The log showed "background 0, speech needs 250" all day: the room (TV, a meeting) never dropped below `MIN_RMS`, and the detector only learned the background while it was quiet, so it never learned it.
+  - So no pause was ever found, and all sound became back-to-back 10 s slices. Only the first 6 s of each was understood (`WAKE_LISTEN_S`), and "Hey," could land in one slice and the rest in the next. Whisper also wrote "Hey, PMO".
+  - Fixes in `voice.py`:
+    - The background is now the quietest 5 % of the last 10 s (`NOISE_WINDOW_FRAMES`, `NOISE_PERCENTILE`), learned all the time.
+    - A burst cut at `MAX_BURST_MS` starts the next one 2 s back (`CUT_OVERLAP_FRAMES`).
+    - `WAKE_LISTEN_S` is 10, so whole slices are heard.
+    - `WAKE` also accepts p/v·m·o and "bee mo".
+  - **Wake words are now a map you can edit:** `data/wake-words.json`.
+    - `greetings` (hey, hi, ok, yo…): with any spelling, even mid-sentence.
+    - `weakGreetings` (a, eh, he): with `names` only, at the start of a sentence.
+    - `names` (bmo, bemo, beamo…): also wake with no greeting, at the start.
+    - `soundalikes` (pmo, vmo, demo, emo…): only after a real greeting.
+    - Each spelling also matches with letters stretched, spaced or dotted, joined to the greeting, and with a trailing h/e/w (`build_wake`).
+    - `examples.wake` and `examples.notWake` are checked by `test_wake_words_file_examples`.
+    - Replayed on the 230 heard lines from 12-09: it woke on all 7 real questions (including "Hey, PMO") and on none of the room talk.
+  - Tests: 60 pass, with a `talk()` helper (syllables with dips), because a steady tone now becomes background after about 10 s. Not yet tried on the Pi; check "mic level … background" in `bmo-log.txt`.
+- **2026-12-09 (later): the voice works on 64-bit.** `setup-voice.sh` finished at 10:04 with Piper and `ggml-tiny.en-q8_0` (1.07 s for 3 s of audio).
+  - Spoken answers start 1.8–5.1 s after the user stops talking (it was about 20 s on 32-bit). 6 s of speech is understood in about 1.2 s.
+  - It still transcribes all room talk: 230 "heard" lines in the log.
+  - A full install was then written (firstrun re-armed) with the pointer fix (`?kiosk`), SSH on and the deploy key (`~/.ssh/bmo_pi`). After that boot, `./scripts/deploy.sh` should work with no card swaps (not yet tried).
+- **2026-12-09: the card lost the whole `transit-display` folder** (no autostart, no beep).
+  - The first 64-bit boots worked: firstrun, the HAT (beep, mic), Wi-Fi. The voice build (whisper) restarted after a broken clone, then the power was cut at about 37 %.
+  - On the next boot, the Pi's `fsck.repair` found the folder's entry broken and turned its files into 130 `FSCK*.REC` fragments in the card's top folder. Those and the broken folder were deleted, and a full install was written again (firstrun re-armed).
+  - Cause: `bmo-voice-setup.service` appended its log straight to the FAT partition, with thousands of writes over a 30-minute build, while the power gets pulled. It now logs to `/var/log/bmo-voice-setup.log`, and `bmo-logs.sh` copies it to the card as `voice-setup-log.txt` every 2 min (temp file, then rename). `install-to-card.sh` also puts `.metadata_never_index` on the card so Spotlight stays off it.
+  - The voice build in `/opt/bmo-voice` (ext4) should resume. Don't pull the power while it builds; shut down from the settings page.
+  - **Mouse pointer still showed:** the page hid it only at exactly 1024×600 (other sizes count as a laptop preview), and `unclutter` only arrives with the voice install, after the kiosk has started. Now `kiosk.sh` opens `/?kiosk`, which sets `body.kiosk` (`cursor: none !important`) at any size. On the card since the later 12-09 install.
 - **2026-12-08 latency work (not yet verified on the Pi):** whisper now runs greedy with no fallback (`-bs 1 -bo 1 -nf`; whisper-cli's default is a 5-way beam search plus retries). Piper now stays running (`speak.LivePiper`, `--output_dir` mode, one line in and a WAV path out), is warmed up at start, and keeps the last 40 phrases. If the live mode fails, it falls back to one Piper run per sentence and logs "keeping Piper running didn't work". Check `bmo-log.txt` for "Piper is ready", "understood in" and "speaking X s after".
   - Also on 2026-12-08: the mic is now read in real time (`Voice.run_live`) while another thread runs whisper. Bursts that pile up meanwhile (the room has a TV; on 12-08 whisper was busy on TV talk all the time) are understood together (`merge_bursts`, newest 10 s; `find_wake` finds "Hey BMO" after other talk).
   - Fixed a lost-question bug: after "Hey BMO", a pause, then the question, BMO used to beep and drop the question it had already recorded. Now it skips the beep when more speech is waiting.
@@ -194,6 +228,21 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
   - Commit the changes.
   - Uninstall Homebrew cmake/sox/ollama.
   - Restore the deleted `gemma:latest` Ollama model with `ollama pull gemma`.
+
+## Deploying over the network (no SD card)
+`./scripts/deploy.sh` sends the changes over Wi-Fi: it rsyncs the same files as `install-to-card.sh` to `/boot/transit-display` on the Pi, then restarts `transit-display.service` and reopens the kiosk.
+- `--setup` also re-runs `pi/firstrun.sh --chained` (service files, autostart).
+- `--reboot` restarts the whole Pi afterwards.
+- `--logs` shows BMO's logs.
+- The host is `PI=user@host` (default `$USER@raspberrypi.local`).
+- `config.txt` changes (the audio HAT lines) still go through the card.
+
+One-time setup (2026-12-09), with nothing typed on the Pi:
+- `install-to-card.sh` makes a BMO-only key on the Mac (`~/.ssh/bmo_pi`, no passphrase) and copies its public half to the card (`transit-display/authorized_keys`).
+- A full install re-arms firstrun, which turns SSH on (`raspi-config nonint do_ssh 0`) and adds the key to the Pi user's `~/.ssh/authorized_keys`.
+- An `--update` copy puts the key on the card but doesn't install it: firstrun has to run once.
+- `deploy.sh` needs password-free sudo and rsync on the Pi (both normal on Pi OS); it says so if either is missing.
+- After a reflash the Pi's host key changes: `ssh-keygen -R raspberrypi.local`.
 
 ## Gotchas
 - On the Mac, use `/usr/bin/python3` (3.9). Homebrew's python3 is 3.15.

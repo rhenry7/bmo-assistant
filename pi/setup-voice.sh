@@ -3,7 +3,8 @@
 # whisper.cpp's whisper-cli, downloads the tiny English speech model, and
 # Piper (text to speech) with BMO's voice, into /opt/bmo-voice. Takes 10-20 minutes on a Pi 4. Runs by itself on the first
 # boot with internet (bmo-voice-setup.service) and logs to
-# /boot/transit-display/voice-setup-log.txt; safe to run again by hand:
+# /var/log/bmo-voice-setup.log (copied to the card as voice-setup-log.txt
+# every 2 minutes); safe to run again by hand:
 #   sudo bash /boot/transit-display/pi/setup-voice.sh
 set -euo pipefail
 DIR=${BMO_VOICE_DIR:-/opt/bmo-voice}
@@ -97,7 +98,7 @@ for i in $(seq 1 20); do
   echo "apt-get update failed (try $i); trying again in 30 s"; sleep 30
 done
 for i in $(seq 1 20); do
-  apt-get install -y build-essential cmake git curl alsa-utils espeak-ng && break
+  apt-get install -y build-essential cmake git curl alsa-utils espeak-ng unclutter && break
   echo "apt-get install failed (try $i); trying again in 30 s"; sleep 30
 done
 
@@ -105,9 +106,18 @@ mkdir -p "$DIR/models"
 if [ ! -x "$CLI" ]; then
   # Keep an earlier download and build (it takes ~20 minutes on a Pi 4):
   # only what's missing is built again.
-  if [ ! -f "$DIR/whisper.cpp/CMakeLists.txt" ]; then
-    rm -rf "$DIR/whisper.cpp"
-    git clone --depth 1 --branch "$WHISPER_TAG" https://github.com/ggml-org/whisper.cpp "$DIR/whisper.cpp"
+  # A download cut short (the Pi restarted mid-clone, 2026-12-08) leaves
+  # broken files that fail every build: keep a copy only if git says it's
+  # complete and unchanged, and download into a side folder first.
+  src_ok() {
+    grep -q '^project(' "$DIR/whisper.cpp/CMakeLists.txt" 2>/dev/null \
+      && git -C "$DIR/whisper.cpp" diff --quiet HEAD 2>/dev/null
+  }
+  if ! src_ok; then
+    echo "Downloading whisper.cpp $WHISPER_TAG..."
+    rm -rf "$DIR/whisper.cpp" "$DIR/whisper.cpp.part"
+    git clone --depth 1 --branch "$WHISPER_TAG" https://github.com/ggml-org/whisper.cpp "$DIR/whisper.cpp.part"
+    mv "$DIR/whisper.cpp.part" "$DIR/whisper.cpp"
   fi
   cd "$DIR/whisper.cpp"
   # 32-bit Pi OS: 64-bit atomics live in libatomic, which isn't linked by
@@ -121,7 +131,12 @@ if [ ! -x "$CLI" ]; then
   configure && build || {
     echo "Build failed; starting the build over from scratch."
     rm -rf build
-    configure && build
+    configure && build || {
+      # Still failing: download it fresh on the next try (a minute later).
+      echo "Build failed again; whisper.cpp will be downloaded again next time."
+      cd "$DIR" && rm -rf "$DIR/whisper.cpp"
+      exit 1
+    }
   }
 fi
 

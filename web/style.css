@@ -22,4 +22,6 @@ html, body {
 }
 
 body.preview { cursor: default; background: #222; }
+/* On the Pi (kiosk.sh opens ?kiosk): never a pointer, whatever the screen size. */
+body.kiosk, body.kiosk * { cursor: none !important; }
 body.preview #board { box-shadow: 0 0 0 1px #333, 0 20px 60px rgba(0, 0, 0, .6); }

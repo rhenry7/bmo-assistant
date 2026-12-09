@@ -306,5 +306,33 @@ class Answers(unittest.TestCase):
         self.assertTrue(self.ask("hey BMO"))   # just the name: a hello
 
 
+class Preview(unittest.TestCase):
+    """brain.preview: what voice.py's Prepare makes the sound of ahead of time."""
+
+    def test_same_words_as_asking(self):
+        for q in ["what's the weather", "what's the next G train", "when's the next Knicks game"]:
+            b, now = make_brain()
+            ahead = b.preview(q, now)
+            self.assertTrue(ahead, q)
+            self.assertEqual(ahead, b.ask(q, now)["answer"], q)
+
+    def test_remembers_nothing(self):
+        b, now = make_brain()
+        b.ask("when's the next Knicks game", now)
+        ctx, last = b.ctx, b.last_answer
+        b.preview("what's the weather", now)
+        self.assertIs(b.ctx, ctx)              # "and tomorrow?" still follows the real question
+        self.assertEqual(b.last_answer, last)  # "say that again" too
+
+    def test_never_looks_things_up(self):
+        b, now = make_brain()
+        self.assertIsNone(b.preview("who wrote the hobbit", now))
+        self.assertIsNone(b.preview("thanks", now))
+
+    def test_wording_holds_for_a_while(self):
+        b, now = make_brain()
+        self.assertEqual(len({b.ask("hey BMO", now)["answer"] for _ in range(5)}), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

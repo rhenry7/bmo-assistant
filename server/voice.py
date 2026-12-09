@@ -18,6 +18,7 @@ Test on a laptop with a recording instead of the mic:
 """
 import array
 import io
+import json
 import math
 import os
 import queue
@@ -35,23 +36,33 @@ FRAME = 480                # 30 ms of 16 kHz mono 16-bit audio
 FRAME_MS = 30
 
 # Speech detection: a frame is speech when it's this many times louder than
-# the room's background noise (tracked as it changes), and at least MIN_RMS.
+# the room's background noise, and at least MIN_RMS. The background is the
+# quiet end (NOISE_PERCENTILE) of the last NOISE_WINDOW_FRAMES: the gaps between
+# words, so it's learned even in a room that's never quiet (2026-12-09: a TV
+# kept every frame over MIN_RMS, the old "learn only while quiet" never
+# learned, and all sound became back-to-back 10 s slices).
 NOISE_RATIO = 3.0
 MIN_RMS = 250
+NOISE_WINDOW_FRAMES = 333  # 10 s: it has breaths and pauses even when people talk on
+NOISE_PERCENTILE = 0.05
 START_FRAMES = 3           # 90 ms of speech starts a burst
 PRE_ROLL_FRAMES = 10       # keep 300 ms from before it started
 END_SILENCE_MS = 600       # this much quiet ends it (a longer pause is fine: see on_burst)
 MAX_BURST_MS = 10_000
+CUT_OVERLAP_FRAMES = 67    # 2 s: a burst cut at MAX_BURST_MS starts the next one
+                           # this far back, so "Hey BMO" on the cut isn't split
 MIN_SPEECH_MS = 200        # bursts with less actual speech (a click, a cough) are dropped
 
 ASK_TIMEOUT_S = 10         # after a bare "Hey BMO", wait this long for the question to start
-WAKE_LISTEN_S = 6          # waiting for "Hey BMO": only a burst's first 6 s are understood
+WAKE_LISTEN_S = 10         # waiting for "Hey BMO": a burst's first 10 s are understood (all of
+                           # a MAX_BURST_MS burst; 6 s left 4 s of every slice unheard)
 CATCH_UP_S = 10            # bursts that piled up while whisper was busy: the newest this much, at once
 HEARD_SHOW_S = 8           # how long the board shows the answer afterwards
 DONT_KNOW = "I don't know that one yet. Ask me about the weather, the trains, or the game!"
 THINKING_AFTER_S = 1.2     # play a "let me think" clip if an answer takes longer
 THINKING_EVERY_S = 5
 MIC_LOG_S = 300            # log the mic's loudest level this often
+PREPARE_EVERY_S = 15       # make the sound of common answers ahead this often (Prepare)
 LOG_MAX_BYTES = 2_000_000
 
 
@@ -66,12 +77,47 @@ class Sounds:
         files = sorted((self.folder / kind).glob("*.wav")) if self.folder.is_dir() else []
         return random.choice(files).read_bytes() if files else None
 
-# "Hey BMO" as whisper tends to write it: "hey bmo", "hey b.m.o.", "hey beemo",
-# "hey, bemo", "a bmo", "hi bmo", "ok bmo"...
-WAKE = re.compile(
-    r"^\W*(?:hey|hay|hi|a|ok|okay)\W+(?:b\W*m\W*o|be+mo|bea?mo|bimo|vimo|beemo|bmo)\b\W*",
-    re.IGNORECASE,
-)
+# "Hey BMO" as whisper writes it: the spellings are in data/wake-words.json
+# (names, soundalikes, greetings, with the rules for each). Every spelling also
+# matches with its letters stretched ("bmoooh"), spaced or dotted ("B. M. O."),
+# joined to the greeting ("heybmo") and with a trailing h/e/w.
+WAKE_WORDS_PATH = Path(__file__).resolve().parent.parent / "data" / "wake-words.json"
+_WAKE_FALLBACK = {"greetings": ["hey", "hi", "ok", "okay"], "weakGreetings": ["a"],
+                  "names": ["bmo", "bemo", "beamo", "bimo"], "soundalikes": ["pmo", "vmo"]}
+
+
+def load_wake_words(path=WAKE_WORDS_PATH):
+    try:
+        data = json.loads(Path(path).read_text())
+        return {k: [w.lower() for w in data.get(k, [])] for k in _WAKE_FALLBACK}
+    except (OSError, ValueError) as e:
+        print(f"voice: can't read {path} ({e}); using the built-in wake words", flush=True)
+        return _WAKE_FALLBACK
+
+
+def _spelling(word):
+    """"bemo" → b+ e+ m+ o+, anything but letters allowed between them
+    (doubled letters in the list count once: "beemo" is "bemo")."""
+    letters = re.sub(r"(.)\1+", r"\1", re.sub(r"[^a-z]", "", word))
+    return r"[\W_]*".join(re.escape(c) + "+" for c in letters)
+
+
+def _any(words):
+    return "(?:" + "|".join(sorted({_spelling(w) for w in words if w}, key=len, reverse=True)) + ")"
+
+
+def build_wake(words):
+    """(at the start of a sentence, anywhere) regexes from load_wake_words()."""
+    greet, weak = _any(words["greetings"]), _any(words["weakGreetings"])
+    names, sounds = _any(words["names"]), _any(words["soundalikes"])
+    sep, end = r"[\W_]*", r"[ehw]*\b[\W_]*"
+    start = re.compile(
+        rf"^{sep}(?:{greet}{sep}(?:{names}|{sounds})|{weak}{sep}{names}|{names}){end}", re.IGNORECASE)
+    anywhere = re.compile(rf"\b{greet}{sep}(?:{names}|{sounds}){end}", re.IGNORECASE)
+    return start, anywhere
+
+
+WAKE, WAKE_ANYWHERE = build_wake(load_wake_words())
 WHISPER_PROMPT = "Hey BMO, what's the weather?"
 
 
@@ -102,6 +148,10 @@ def find_wake(text):
         woke, rest = split_wake(parts[i])
         if woke:
             return True, " ".join([rest, *parts[i + 1:]]).strip()
+    # Mid-sentence, after a real greeting: "so anyway hey BMO what's the weather".
+    m = WAKE_ANYWHERE.search(text or "")
+    if m:
+        return True, text[m.end():].strip()
     return False, ""
 
 
@@ -140,6 +190,7 @@ class SpeechDetector:
     def __init__(self):
         self.level = 0.0       # the last frame's loudness, for the mic-level log
         self.noise = None
+        self.recent = []       # the last NOISE_WINDOW_FRAMES levels
         self.pre = []
         self.burst = None
         self.loud_run = 0
@@ -152,10 +203,11 @@ class SpeechDetector:
     def feed(self, frame):
         level = rms(frame)
         self.level = level
+        self.recent.append(level)
+        if len(self.recent) > NOISE_WINDOW_FRAMES:
+            self.recent.pop(0)
+        self.noise = sorted(self.recent)[int(len(self.recent) * NOISE_PERCENTILE)]
         loud = level > self.threshold()
-        if not loud:
-            # Follow the background noise slowly, only while it's quiet.
-            self.noise = level if self.noise is None else self.noise * 0.95 + level * 0.05
 
         if self.burst is None:
             self.pre.append(frame)
@@ -175,9 +227,16 @@ class SpeechDetector:
         length_ms = len(self.burst) * FRAME_MS
         if self.quiet_ms >= END_SILENCE_MS or length_ms >= MAX_BURST_MS:
             audio = b"".join(self.burst)
-            self.burst = None
-            self.loud_run = 0
-            if self.loud_frames * FRAME_MS >= MIN_SPEECH_MS:
+            speech_ms = self.loud_frames * FRAME_MS
+            if self.quiet_ms >= END_SILENCE_MS:
+                self.burst = None
+                self.loud_run = 0
+            else:
+                # No pause yet (talk, or a TV): carry on in a new burst that
+                # starts 2 s back.
+                self.burst = self.burst[-CUT_OVERLAP_FRAMES:]
+                self.loud_frames = 0
+            if speech_ms >= MIN_SPEECH_MS:
                 return audio
         return None
 
@@ -204,6 +263,72 @@ def beep_wav(freq=880, ms=140, volume=0.3):
         for i in range(n)
     ))
     return to_wav(samples.tobytes())
+
+
+def chirp_wav(volume=0.18):
+    """A soft rising two-note "got it" (not the listening beep): plays while
+    BMO makes the sound of an answer that isn't ready yet."""
+    out = b""
+    for freq, ms in ((660, 70), (990, 90)):
+        n = RATE * ms // 1000
+        fade = RATE // 200
+        out += array.array("h", (
+            int(32767 * volume * math.sin(2 * math.pi * freq * i / RATE) * min(1, i / fade, (n - i) / fade))
+            for i in range(n)
+        )).tobytes()
+    return to_wav(out)
+
+
+class Prepare:
+    """Makes the sound of BMO's most-asked answers ahead of time (the weather,
+    the next train, the next game), every PREPARE_EVERY_S, so asking one starts
+    speaking as soon as BMO has understood you. Only sentences that changed
+    are made again; it steps aside whenever someone is talking to BMO."""
+
+    def __init__(self, voice, preview, questions, log=print):
+        self.voice = voice
+        self.preview = preview        # brain.preview: question → answer or None
+        self.questions = questions
+        self.log = log
+        self.logged = False
+
+    def busy(self):
+        v = self.voice
+        return bool(v.busy or v.waiting_since is not None or v.more_speech()
+                    or v.snapshot()["state"] != "idle")
+
+    def once(self):
+        if self.busy():
+            return None
+        texts = [t for t in (self.preview(q) for q in self.questions) if t]
+        started = time.time()
+        made = self.voice.speak.prepare(texts, pause=self.busy)
+        if not self.logged and texts:
+            self.log(f"voice: {len(texts)} answers ready ahead ({made} sentences made in {time.time() - started:.1f} s)")
+            self.logged = True
+        return made
+
+    def run(self):
+        while True:
+            try:
+                self.once()
+            except Exception as e:  # never stop BMO over this
+                self.log(f"voice: preparing answers failed: {e}")
+            time.sleep(PREPARE_EVERY_S)
+
+
+def prepare_questions(config):
+    """The questions whose answers are made ahead: the weather, each train and
+    bus at your stops, each team's next game (config.json: voice.prepare can
+    list others)."""
+    cfg = config.get("voice") or {}
+    if isinstance(cfg.get("prepare"), list):
+        return cfg["prepare"]
+    qs = ["what's the weather", "what's the next train"]
+    qs += [f"what's the next {s['route']} train" for s in config.get("subway", []) if s.get("route")]
+    qs += [f"when's the next {b['route']} bus" for b in config.get("buses", []) if b.get("route")]
+    qs += [f"when's the next {t['name']} game" for t in config.get("sports", []) if t.get("name")]
+    return list(dict.fromkeys(qs))
 
 
 class Whisper:
@@ -279,6 +404,7 @@ class Voice:
         self.busy = False           # working on a burst
         self.heard_at = None        # when the burst being answered ended
         self.more_speech = lambda: False  # run_live: has the mic more speech waiting?
+        self.ack = None             # a sound while an answer's sound is made (chirp_wav)
 
     def set(self, state, text="", question=""):
         with self.lock:
@@ -310,7 +436,7 @@ class Voice:
                 self.set("speaking", reply, question)
             try:
                 if getattr(self.speak, "takes_on_start", False):
-                    self.speak(reply, on_start=sound_starts)
+                    self.speak(reply, on_start=sound_starts, **({"ack": self.ack} if self.ack else {}))
                 else:
                     sound_starts()
                     self.speak(reply)
@@ -571,9 +697,10 @@ def aplay(device):
     return play
 
 
-def start(config, root, answer=None):
+def start(config, root, answer=None, preview=None):
     """Starts listening in the background if voice is set up; returns the Voice
-    or None. [answer] turns a question into the words to say."""
+    or None. [answer] turns a question into the words to say; [preview] (the
+    brain's) lets BMO make common answers' sound ahead of time."""
     cfg = config.get("voice") or {}
     if not cfg.get("enabled", True):
         return None
@@ -597,6 +724,12 @@ def start(config, root, answer=None):
                   play=aplay(speaker) if cfg.get("beep", True) else None,
                   log=log, answer=answer, speak=make_speaker(cfg, home, speaker, log),
                   sounds=Sounds(cfg.get("sounds") or root / "sounds") if cfg.get("clips", True) else None)
+
+    if voice.speak and cfg.get("ack", True):
+        voice.ack = chirp_wav()
+    if voice.speak and preview and cfg.get("prepare", True) and hasattr(voice.speak, "prepare"):
+        threading.Thread(target=Prepare(voice, preview, prepare_questions(config), log).run,
+                         daemon=True, name="prepare").start()
 
     def run():
         voice.clip("greeting")  # "BMO is online!" before the mic opens

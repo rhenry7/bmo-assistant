@@ -14,6 +14,8 @@ OUT=/boot/transit-display/status.txt
   echo "Wi-Fi country: $(wpa_cli -i wlan0 get country 2>/dev/null)"
   wpa_cli -i wlan0 status 2>/dev/null | grep -E '^(wpa_state|ip_address)=' | sed 's/^/  /'
   echo "Wi-Fi config has a network: $(grep -c 'ssid=' /etc/wpa_supplicant/wpa_supplicant.conf 2>/dev/null)"
+  # Bookworm: Wi-Fi is NetworkManager's.
+  command -v nmcli >/dev/null && nmcli -t -f NAME,TYPE,DEVICE connection show --active 2>/dev/null | sed 's/^/  nm: /'
   echo
   echo "--- Internet ---"
   ip -4 -o addr show | awk '{print "  " $2 " " $4}'

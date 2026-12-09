@@ -1,5 +1,5 @@
 [Unit]
-Description=Copy BMO's voice log to the card every 2 minutes
+Description=Copy BMO's logs to the card every 2 minutes
 
 [Timer]
 OnBootSec=1min

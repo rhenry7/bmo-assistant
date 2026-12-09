@@ -25,6 +25,16 @@ def tone(ms, level=4000):
     return array.array("h", (int(level * math.sin(2 * math.pi * 220 * i / RATE)) for i in range(RATE * ms // 1000))).tobytes()
 
 
+def talk(ms, level=4000):
+    """Talk with no pause: syllables (250 ms) with the short dips between them
+    (60 ms), unlike a steady hum, which becomes the background."""
+    out, left = b"", ms
+    while left > 0:
+        out += tone(min(250, left), level) + noise(min(60, max(left - 250, 0)) or 0)
+        left -= 310
+    return out
+
+
 def run(audio, said):
     """Feeds [audio] through a Voice whose transcriber returns [said] in order."""
     said = list(said)
@@ -44,16 +54,33 @@ class WakeWords(unittest.TestCase):
     def test_spellings_whisper_uses(self):
         for text in ["Hey BMO, what's the weather?", "hey b.m.o. what's the weather?", "Hey Beemo what's the weather?",
                      "Hey, BMO. What's the weather?", "Hi Bemo, what's the weather?", "OK BMO what's the weather?",
-                     "A BMO, what's the weather?"]:
+                     "A BMO, what's the weather?", "Hey, PMO, what's the weather?", "Hey Bee-mo, what's the weather?"]:
             woke, rest = voice.split_wake(text)
             self.assertTrue(woke, text)
             self.assertEqual(rest.lower().rstrip("?"), "what's the weather", text)
+
+    def test_wake_words_file_examples(self):
+        # Every example in data/wake-words.json: add a spelling there, add it
+        # to examples.wake, and this checks it.
+        import json
+        data = json.loads(voice.WAKE_WORDS_PATH.read_text())
+        for text in data["examples"]["wake"]:
+            woke, rest = voice.find_wake(text)
+            self.assertTrue(woke, f"should wake: {text!r}")
+            self.assertEqual(rest.lower().rstrip("?"), "what's the weather", text)
+        for text in data["examples"]["notWake"]:
+            self.assertFalse(voice.find_wake(text)[0], f"should not wake: {text!r}")
+
+    def test_wake_mid_sentence_needs_a_real_greeting(self):
+        self.assertEqual(voice.find_wake("so anyway hey BMO what's the weather"), (True, "what's the weather"))
+        self.assertFalse(voice.find_wake("we saw a demo yesterday")[0])
+        self.assertFalse(voice.find_wake("they bmo")[0])
 
     def test_bare_wake(self):
         self.assertEqual(voice.split_wake("Hey BMO."), (True, ""))
 
     def test_not_wake(self):
-        for text in ["What's the weather?", "hey bob", "they bmo", "", "The BMO account"]:
+        for text in ["What's the weather?", "hey bob", "they bmo", "", "The BMO account", "Hey, PM, the meeting", "hey pmos"]:
             self.assertFalse(voice.split_wake(text)[0], text)
 
     def test_clean_transcript(self):
@@ -74,8 +101,31 @@ class Detector(unittest.TestCase):
         self.assertEqual(bursts, [])
 
     def test_long_speech_is_cut_at_the_limit(self):
-        _, bursts, _ = run(noise(500) + tone(13_000) + noise(1000), ["a", "b"])
+        _, bursts, _ = run(noise(500) + talk(13_000) + noise(1000), ["a", "b"])
         self.assertEqual(len(bursts), 2)
+
+
+    def test_learns_a_room_that_is_never_quiet(self):
+        # 2026-12-09: a TV kept every frame over MIN_RMS. The background is
+        # still learned, and speech well above it ends at its pause.
+        d = voice.SpeechDetector()
+        audio = noise(8000, level=400) + tone(1500, level=6000) + noise(1500, level=400)
+        bursts = [b for i in range(0, len(audio) - voice.FRAME * 2 + 1, voice.FRAME * 2)
+                  if (b := d.feed(audio[i:i + voice.FRAME * 2]))]
+        self.assertGreater(d.noise, 250)
+        self.assertEqual(len(bursts), 1)
+        self.assertLess(len(bursts[0]) / 2 / RATE, 3)   # the tone and its pause, not a 10 s slice
+
+    def test_cut_bursts_overlap(self):
+        # Talk with no pause is cut every 10 s; the next slice starts 2 s back,
+        # so "Hey BMO" right on the cut is whole in one of them.
+        d = voice.SpeechDetector()
+        audio = noise(500) + talk(15_000) + noise(1500)
+        bursts = [b for i in range(0, len(audio) - voice.FRAME * 2 + 1, voice.FRAME * 2)
+                  if (b := d.feed(audio[i:i + voice.FRAME * 2]))]
+        first, second = bursts[0], bursts[1]
+        overlap = voice.CUT_OVERLAP_FRAMES * voice.FRAME * 2
+        self.assertEqual(first[-overlap:], second[:overlap])
 
 
 class Flow(unittest.TestCase):
@@ -191,7 +241,7 @@ class Live(unittest.TestCase):
         merged = voice.merge_bursts(bursts)
         self.assertFalse(merged.startswith(b"\1"))      # the oldest didn't fit
         self.assertTrue(merged.startswith(b"\2") and merged.endswith(b"\3"))
-        long = voice.merge_bursts([b"\4" * 9 * second])  # one burst always goes, trimmed to its start
+        long = voice.merge_bursts([b"\4" * 12 * second])  # one burst always goes, trimmed to its start
         self.assertEqual(len(long), voice.WAKE_LISTEN_S * second)
 
     def test_question_after_a_pause_is_not_lost(self):
@@ -314,6 +364,67 @@ class Speaking(unittest.TestCase):
 class Devices(unittest.TestCase):
     def test_beep_is_a_wav(self):
         self.assertTrue(voice.beep_wav().startswith(b"RIFF"))
+
+
+class Ahead(unittest.TestCase):
+    """Answers made ahead (speak.Speaker.prepare, voice.Prepare) and the chirp."""
+
+    def speaker(self, played):
+        import speak
+        made = []
+        sp = speak.Speaker([], "", played.append)
+        sp._synth = lambda text: made.append(text) or f"wav:{text}"
+        return sp, made
+
+    def test_prepared_answer_plays_without_making(self):
+        played = []
+        sp, made = self.speaker(played)
+        self.assertEqual(sp.prepare(["It's 45 degrees. Clear."]), 2)
+        made.clear()
+        sp("It's 45 degrees. Clear.", ack="chirp")
+        self.assertEqual(made, [])                       # nothing to make
+        self.assertEqual(played, ["wav:It's 45 degrees.", "wav:Clear."])  # and no chirp
+
+    def test_chirp_while_making(self):
+        played = []
+        sp, _ = self.speaker(played)
+        sp("The G in 9 minutes.", ack="chirp")
+        self.assertEqual(played, ["chirp", "wav:The G in 9 minutes."])
+
+    def test_only_changed_sentences_are_made_and_old_ones_dropped(self):
+        sp, made = self.speaker([])
+        sp.prepare(["It's 45. Clear.", "The G in 9 minutes."])
+        made.clear()
+        self.assertEqual(sp.prepare(["It's 45. Clear.", "The G in 8 minutes."]), 1)
+        self.assertEqual(made, ["The G in 8 minutes."])
+        self.assertNotIn("The G in 9 minutes.", sp.ready)
+
+    def test_steps_aside_when_someone_talks(self):
+        sp, made = self.speaker([])
+        self.assertEqual(sp.prepare(["One. Two."], pause=lambda: True), 0)
+        self.assertEqual(made, [])
+
+    def test_prepare_loop(self):
+        sp, made = self.speaker([])
+        v = voice.Voice(transcribe=None, log=lambda m: None, speak=sp)
+        p = voice.Prepare(v, {"weather": "It's 45. Clear.", "lookup": None}.get, ["weather", "lookup"],
+                          log=lambda m: None)
+        self.assertEqual(p.once(), 2)
+        v.set("thinking")                  # someone asked BMO something: wait
+        self.assertIsNone(p.once())
+
+    def test_questions_from_config(self):
+        qs = voice.prepare_questions({"subway": [{"route": "G"}], "buses": [{"route": "B38"}],
+                                      "sports": [{"name": "knicks"}]})
+        self.assertIn("what's the next G train", qs)
+        self.assertIn("when's the next B38 bus", qs)
+        self.assertIn("when's the next knicks game", qs)
+        self.assertEqual(voice.prepare_questions({"voice": {"prepare": ["hi"]}}), ["hi"])
+
+    def test_chirp_is_a_short_wav(self):
+        import wave
+        with wave.open(io.BytesIO(voice.chirp_wav())) as w:
+            self.assertLess(w.getnframes() / w.getframerate(), 0.3)
 
 
 if __name__ == "__main__":

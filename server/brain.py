@@ -31,6 +31,8 @@ ROOT = Path(__file__).resolve().parent.parent
 INTENTS_PATH = ROOT / "data" / "intents.json"
 
 FOLLOWUP_S = 60                # how long BMO remembers the last question
+WORDING_S = 600                # answers with several wordings keep one this long (see say)
+PREVIEW_DOMAINS = ("weather", "transit", "sports")  # preview: answers from the board's own data
 STALE_MIN = {"weather": 60, "subway": 2, "buses": 2, "sports": 5, "standings": 12 * 60}
 UA = {"User-Agent": "bmo-assistant/1.0 (personal home display)"}
 
@@ -483,7 +485,10 @@ class Brain:
     def say(self, intent, case, **vals):
         t = self.intents[intent]["answers"][case]
         if isinstance(t, list):
-            t = random.choice(t)
+            # Varied, but the same wording for 10 minutes at a time: then an
+            # answer BMO prepared ahead (voice.py, preview) is word for word
+            # what it says when asked, and its sound is ready.
+            t = random.Random(f"{intent}/{case}/{int(time.time() // WORDING_S)}").choice(t)
         return t.format(**vals)
 
     def _expand_examples(self):
@@ -616,6 +621,29 @@ class Brain:
     def answer(self, question):
         """The words to say for [question]."""
         return self.ask(question)["answer"]
+
+    def preview(self, question, now=None):
+        """The answer [question] would get right now, from the board's own data
+        only (weather, transit, sports; never a lookup), without remembering it
+        (no follow-up, no "repeat", no log). None if it isn't one of those.
+        voice.py uses it to make the sound of common answers ahead of time."""
+        with self.lock:
+            now = now or datetime.now()
+            snap = self.snapshot() or {}
+            saved = self.ctx, self.last_answer, self._debug
+            self.ctx = None            # as if asked fresh
+            try:
+                texts = []
+                for part in self.split(clean(question), now, snap):
+                    intent, s = self.understand(part, now, snap)
+                    if not intent or intent.split(".")[0] not in PREVIEW_DOMAINS:
+                        return None
+                    texts.append(self.respond(intent, s, part, now, snap))
+                return " ".join(t for t in texts if t).strip() or None
+            except Exception:
+                return None
+            finally:
+                self.ctx, self.last_answer, self._debug = saved
 
     def last_debug(self):
         return dict(self._debug)

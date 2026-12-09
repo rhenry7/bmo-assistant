@@ -556,7 +556,7 @@ def main():
     Handler.brain = bmo_brain.Brain(state.snapshot, CONFIG)
     # BMO's ears and voice when they're set up (pi/setup-voice.sh); typed
     # questions (/api/ask) work either way.
-    Handler.voice = bmo_voice.start(CONFIG, ROOT, answer=Handler.brain.answer) or \
+    Handler.voice = bmo_voice.start(CONFIG, ROOT, answer=Handler.brain.answer, preview=Handler.brain.preview) or \
         bmo_voice.Voice(transcribe=None, answer=Handler.brain.answer)
     server = ThreadingHTTPServer((args.host, args.port), partial(Handler, directory=str(WEB)))
     print(f"Transit Display on http://{args.host}:{args.port}")

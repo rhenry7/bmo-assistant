@@ -38,6 +38,8 @@ const LINE_COLORS = {
 const DARK_TEXT = new Set(["N", "Q", "R", "W"]);
 
 const params = new URLSearchParams(location.search);
+// Opened by the Pi's kiosk.sh: hide the mouse pointer (style.css).
+if (params.has("kiosk")) document.body.classList.add("kiosk");
 const demo = params.has("demo");
 let state = null;
 let lastOk = 0;
