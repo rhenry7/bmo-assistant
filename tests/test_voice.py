@@ -158,6 +158,13 @@ class Detector(unittest.TestCase):
         audio = noise(500) + tone(700, 6000) + noise(300) + talk(2000, 2000) + noise(400) + talk(800, 2000) + noise(1500)
         self.assertEqual(len(self.feed_all(audio)), 1)
 
+    def test_speech_ending_just_after_a_cut_is_kept(self):
+        # Talk that ends just after the 10 s cut: the slice after it has hardly any new speech
+        # (plus the 2 s it carries over). It must still come out, or a held
+        # question would never be answered.
+        bursts = self.feed_all(noise(500) + talk(9_800) + noise(1500))
+        self.assertEqual([cut for _, _, cut in bursts], [True, False])
+
     def test_cut_flag(self):
         bursts = self.feed_all(noise(500) + talk(13_000) + noise(1500))
         self.assertEqual([cut for _, _, cut in bursts], [True, False])
@@ -256,6 +263,18 @@ class Flow(unittest.TestCase):
         overlap = voice.CUT_OVERLAP_FRAMES * voice.FRAME * 2
         self.assertGreater(bursts[1], bursts[0])          # the cut slice and the rest, joined
         self.assertLess(bursts[1], 14.3 * RATE * 2 + overlap)
+
+    def test_question_is_held_back_once_at_most(self):
+        audio = noise(500) + talk(24_000) + noise(1500)
+        v, bursts, _ = run(audio, ["Hey BMO, what's the–", "Hey BMO, what's the–", "next G train"])
+        self.assertLessEqual(max(bursts), voice.CARRY_MAX_S * RATE * 2)   # whisper never gets a huge clip
+        self.assertTrue(v.snapshot()["question"].startswith("what's the"))
+
+    def test_one_letter_greeting_needs_a_break(self):
+        for text in ["IBM, oh well.", "IBM. Oh well."]:
+            self.assertFalse(voice.find_wake(text)[0], text)
+        for text in ["I, BMO, what's the weather?", "K BMO, what's the weather?", "KBMO, what's the weather?"]:
+            self.assertTrue(voice.find_wake(text)[0], text)
 
     def test_whole_question_before_a_cut_is_answered_at_once(self):
         audio = noise(500) + talk(14_000) + noise(1500)

@@ -115,11 +115,16 @@ def _any(words):
 
 def build_wake(words):
     """(at the start of a sentence, anywhere) regexes from load_wake_words()."""
-    greet, weak = _any(words["greetings"]), _any(words["weakGreetings"])
+    greet = _any(words["greetings"])
+    weak_words = [w for w in words["weakGreetings"] if w]
     names, sounds = _any(words["names"]), _any(words["soundalikes"])
     sep, end = r"[\W_]*", r"[ehw]*\b[\W_]*"
+    # A one-letter weak greeting needs a real break before the name: "I, BMO"
+    # and "K BMO" wake, "IBM, oh well" doesn't.
+    weak = "|".join(f"{_any(group)}{gap}" for group, gap in (
+        ([w for w in weak_words if len(w) > 1], sep), ([w for w in weak_words if len(w) == 1], r"[\W_]+")) if group)
     start = re.compile(
-        rf"^{sep}(?:{greet}{sep}(?:{names}|{sounds})|{weak}{sep}{names}|{names}){end}", re.IGNORECASE)
+        rf"^{sep}(?:{greet}{sep}(?:{names}|{sounds})|(?:{weak}){names}|{names}){end}", re.IGNORECASE)
     anywhere = re.compile(rf"\b{greet}{sep}(?:{names}|{sounds}){end}", re.IGNORECASE)
     return start, anywhere
 
@@ -271,7 +276,9 @@ class SpeechDetector:
                 # starts 2 s back.
                 self.burst = self.burst[-CUT_OVERLAP_FRAMES:]
                 self.levels = self.levels[-CUT_OVERLAP_FRAMES:]
-                self.loud_frames = 0
+                # its speech so far (or a question that ends just after the
+                # cut would be dropped as too short, and never answered)
+                self.loud_frames = sum(lv > self.threshold() for lv in self.levels)
             if speech_ms >= MIN_SPEECH_MS:
                 return audio
         return None
@@ -530,12 +537,13 @@ class Voice:
         question if awake. [cut]: the (last) burst was cut at MAX_BURST_MS and
         the talk goes on. Returns True when BMO made a sound (so the mic's
         backlog is dropped)."""
-        carried = self.carry is not None
+        carry, self.carry = self.carry, None   # read once: tick() may clear it
+        carried = carry is not None
         if carried:
             # The slice before this one was cut with "Hey BMO" in it: this one
-            # starts CUT_OVERLAP_FRAMES back, so join them where it was cut.
-            pcm = self.carry + pcm[CUT_OVERLAP_FRAMES * FRAME * 2:]
-            self.carry = None
+            # starts CUT_OVERLAP_FRAMES back, so join them where it was cut
+            # (no longer than CARRY_MAX_S: whisper is slow on long clips).
+            pcm = (carry + pcm[CUT_OVERLAP_FRAMES * FRAME * 2:])[:CARRY_MAX_S * RATE * 2]
         asking = self.waiting_since is not None
         if self.heard_at is None or not merged:
             self.heard_at = time.time()
@@ -558,7 +566,7 @@ class Voice:
             return False
         self.log(f"voice: heard {text!r}")
         woke, rest = (True, text) if asking else (find_wake if merged else split_wake)(text)
-        if cut and woke and cut_short(rest) and len(pcm) < CARRY_MAX_S * RATE * 2:
+        if cut and woke and not carried and cut_short(rest):   # held back once at most
             # "... Hey BMO, what's the–" | cut | "next G train?": answering now
             # would answer half a question (2026-12-09 sims over a loud TV:
             # about 1 in 8 questions straddled a cut). Hear the rest first; no
