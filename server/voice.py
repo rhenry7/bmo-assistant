@@ -574,7 +574,7 @@ class Voice:
             # after it, is answered now.
             self.log("voice: the question goes on past a cut; hearing the rest")
             self.carry = pcm
-            self.waiting_since = self.waiting_since or time.time()
+            self.waiting_since = time.time()   # the wait for the rest starts now
             self.set("listening")
             return False
         if asking:
@@ -680,7 +680,8 @@ class Voice:
                     self.log(f"voice: mic level over {MIC_LOG_S // 60} min: loudest {loudest:.0f}, "
                              f"background {detector.noise or 0:.0f}, speech needs {detector.threshold():.0f}")
                     loudest, since = 0.0, time.time()
-                self.tick(detector.in_speech)
+                # speech heard but not yet understood may be the question
+                self.tick(detector.in_speech or bool(pending))
         finally:
             with lock:
                 live["stop"] = True

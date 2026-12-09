@@ -276,6 +276,18 @@ class Flow(unittest.TestCase):
         for text in ["I, BMO, what's the weather?", "K BMO, what's the weather?", "KBMO, what's the weather?"]:
             self.assertTrue(voice.find_wake(text)[0], text)
 
+    def test_held_question_gets_a_fresh_wait(self):
+        # After a bare "Hey BMO" BMO was already waiting; the question then ran
+        # past a cut. The wait for the rest starts at the cut, or tick() gives
+        # up on it (and the rest is heard alone, with no wake word: dropped).
+        v = voice.Voice(lambda pcm: "what's the–", log=lambda m: None)
+        v.waiting_since = time.time() - 30
+        v.on_burst(b"\0\0" * RATE, cut=True)
+        self.assertIsNotNone(v.carry)
+        self.assertLess(time.time() - v.waiting_since, 1)
+        v.tick(talking=False)
+        self.assertIsNotNone(v.carry)
+
     def test_whole_question_before_a_cut_is_answered_at_once(self):
         audio = noise(500) + talk(14_000) + noise(1500)
         v, bursts, _ = run(audio, ["Hey BMO, what's the weather? And on the news tonight", "more news"])

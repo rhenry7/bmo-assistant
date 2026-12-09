@@ -2,8 +2,8 @@
 Description=Transit Display (board + live data)
 # Not network-online.target: BMO's face, typed questions and the voice don't
 # need the internet, so the board starts without waiting for Wi-Fi (up to a
-# minute or more without it). The live data retries every few seconds until
-# the network is up (display_server.py's every()).
+# minute or more without it). The live data retries after 5, 10 and 20 s, then
+# every 30 s, until the network is up (display_server.py's every()).
 After=network.target sound.target
 
 [Service]
