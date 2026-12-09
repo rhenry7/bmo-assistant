@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "server"))
 import voice  # noqa: E402
+import speak  # noqa: E402
 
 RATE = voice.RATE
 
@@ -375,6 +376,26 @@ class Ahead(unittest.TestCase):
         sp = speak.Speaker([], "", played.append)
         sp._synth = lambda text: made.append(text) or f"wav:{text}"
         return sp, made
+
+    def test_ready_pieces_play_as_one_sound(self):
+        import wave as w
+        def tone(n, quiet):  # n loud samples, then [quiet] silent ones
+            return voice.to_wav(array.array("h", [5000] * n + [0] * quiet).tobytes())
+        played = []
+        sp = speak.Speaker([], "", played.append)
+        sp._synth = lambda text: self.fail("made " + text)
+        sp.ready = {"At Classon Avenue:": tone(1600, 8000), "the G in 3 minutes, then 10.": tone(1600, 100)}
+        sp("At Classon Avenue: the G in 3 minutes, then 10.")
+        self.assertEqual(len(played), 1)              # one player, no gap from starting it twice
+        with w.open(io.BytesIO(played[0])) as r:
+            gap = r.getnframes() - 1600 - 1600 - 100
+        self.assertAlmostEqual(gap, 16000 * speak.SENTENCE_GAP_MS // 1000, delta=2)  # long quiet cut to a pause
+
+    def test_no_short_piece_after_a_cut(self):
+        self.assertEqual(speak.pieces("Today: rain; tomorrow: sun."), ["Today: rain; tomorrow: sun."])
+        self.assertEqual(speak.pieces("It is 5:05. The score is 3:2."), ["It is 5:05.", "The score is 3:2."])
+        self.assertEqual(speak.pieces("At Classon Avenue: the G to Court Square in 3 minutes, then 10; "
+                                      "and to Church Avenue in 8 minutes.")[0], "At Classon Avenue:")
 
     def test_prepared_answer_plays_without_making(self):
         played = []

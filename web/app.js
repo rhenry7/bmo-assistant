@@ -564,11 +564,13 @@ function stillFor(now = Date.now()) {
 
 function loop(t, woken = false) {
   sleeping = null;
-  if (woken || t - lastFrame > 33) {
+  const drew = woken || t - lastFrame > 33;
+  if (drew) {
     lastFrame = t;
     render(t);
   }
-  const ms = stillFor();
+  // only sleep right after a paint, so the newest picture is what stays up
+  const ms = drew ? stillFor() : 0;
   if (ms > 0) {
     sleeping = setTimeout(() => {
       sleeping = null;

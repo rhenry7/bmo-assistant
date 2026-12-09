@@ -32,6 +32,7 @@ INTENTS_PATH = ROOT / "data" / "intents.json"
 
 FOLLOWUP_S = 60                # how long BMO remembers the last question
 LOOKUP_S = 30                  # the most a lookup (Claude, then Wikipedia) may take, all told
+WIKI_SPARE_S = 6   # of the lookup budget, kept for Wikipedia if Claude doesn't answer
 WORDING_S = 600                # answers with several wordings keep one this long (see say)
 PREVIEW_DOMAINS = ("weather", "transit", "sports")  # preview: answers from the board's own data
 STALE_MIN = {"weather": 60, "subway": 2, "buses": 2, "sports": 5, "standings": 12 * 60}
@@ -1739,8 +1740,10 @@ class Lookup:
         end = time.monotonic() + self.cfg.get("lookupS", LOOKUP_S)
         left = lambda: end - time.monotonic()  # noqa: E731
         if self.cloud_ready():
+            # keep a few seconds for Wikipedia in case Claude doesn't answer
+            spare = WIKI_SPARE_S if self.cfg.get("wikipedia", True) else 0
             try:
-                text = self.ask_claude(question, left)
+                text = self.ask_claude(question, lambda: left() - spare)
                 if text:
                     return text
             except OSError as e:
@@ -1758,6 +1761,8 @@ class Lookup:
             except OSError as e:
                 self.log(f"brain: wikipedia failed: {e}")
                 offline = True
+        if left() < 1:
+            self.log("brain: lookup ran out of time")
         return "I can't reach the internet right now." if offline else None
 
     # Claude over plain HTTPS: the Pi's Python (3.9, 32-bit) can't run the
@@ -1781,9 +1786,14 @@ class Lookup:
                                                 "country": "US", "timezone": "America/New_York"}}]
         headers = {"content-type": "application/json", "x-api-key": self.cloud["apiKey"],
                    "anthropic-version": "2026-10-21"}
+        def spoken(content):
+            text = " ".join(b.get("text", "") for b in content if b.get("type") == "text")
+            text = re.sub(r"[*_#`]+", "", text)
+            return re.sub(r"\s+", " ", text).strip() or None
+
         for _ in range(3):   # a long web search can pause; send it back to continue
             if left() < 1:
-                return None
+                break
             req = urllib.request.Request("https://api.anthropic.com/v1/messages",
                                          data=json.dumps(body).encode(), headers=headers)
             with urllib.request.urlopen(req, timeout=min(self.cloud.get("timeout", 25), left())) as r:
@@ -1793,9 +1803,9 @@ class Lookup:
                 continue
             if msg.get("stop_reason") == "refusal":
                 return None
-            text = " ".join(b.get("text", "") for b in msg.get("content", []) if b.get("type") == "text")
-            text = re.sub(r"[*_#`]+", "", text)
-            return re.sub(r"\s+", " ", text).strip() or None
+            return spoken(msg.get("content", []))
+        # A paused search's text so far is only "let me look that up", not an
+        # answer: say nothing rather than that.
         return None
 
     def ask_wikipedia(self, question, left=lambda: LOOKUP_S):
@@ -1807,12 +1817,12 @@ class Lookup:
         search = urllib.parse.urlencode({"action": "query", "list": "search", "srsearch": topic or q,
                                          "srlimit": 1, "format": "json", "utf8": 1})
         hits = json.loads(fetch(f"https://en.wikipedia.org/w/api.php?{search}",
-                                timeout=min(10, max(1, left()))))["query"]["search"]
+                                timeout=max(0.5, min(10, left()))))["query"]["search"]
         if not hits:
             return None
         title = hits[0]["title"]
         page = json.loads(fetch("https://en.wikipedia.org/api/rest_v1/page/summary/" +
-                                urllib.parse.quote(title.replace(" ", "_")), timeout=min(10, max(1, left()))))
+                                urllib.parse.quote(title.replace(" ", "_")), timeout=max(0.5, min(10, left()))))
         if page.get("type") == "disambiguation":
             return None
         extract = page.get("extract") or ""

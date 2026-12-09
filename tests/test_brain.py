@@ -352,7 +352,7 @@ class LookupTime(unittest.TestCase):
                 mock.patch.object(brain.time, "monotonic", lambda: clock[0]):
             self.assertEqual(look.answer("who wrote the hobbit"), "I can't reach the internet right now.")
         self.assertLessEqual(clock[0], brain.LOOKUP_S)   # was 25 + 10 = 35 s here (up to 95 s)
-        self.assertEqual(timeouts[0], 25)                # Claude gets its own timeout first
+        self.assertEqual(timeouts[0], brain.LOOKUP_S - brain.WIKI_SPARE_S)   # Claude first, leaving time for Wikipedia
 
 
 if __name__ == "__main__":

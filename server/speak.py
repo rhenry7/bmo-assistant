@@ -18,6 +18,8 @@ import wave
 DEFAULT_VOICE = "en_GB-semaine-medium"   # four speakers; BMO is Poppy (young, British, cheerful)
 DEFAULT_SPEAKER = 3                      # 0 prudence, 1 spike, 2 obadiah, 3 poppy
 DEFAULT_PITCH = 1.0
+SENTENCE_GAP_MS = 150   # quiet kept between pieces played as one sound
+QUIET_LEVEL = 300       # samples below this (of 32767) count as quiet at a piece's end
 
 
 def synthesize(cmd, model, text, pitch=DEFAULT_PITCH, speaker=None, effect=None):
@@ -272,19 +274,58 @@ class Speaker:
                 nxt = pool.submit(self.make, parts[0])
                 if waiting:
                     self.play(ack)
-                for i in range(len(parts)):
+                i = 0
+                while i < len(parts):
                     wav = nxt.result()
                     if i == 0:
                         self.log(f"voice: first sentence made in {time.time() - started:.1f} s")
                         if on_start:
                             on_start()
-                    if i + 1 < len(parts):
-                        nxt = pool.submit(self.make, parts[i + 1])
+                    i += 1
+                    # pieces already made play as one sound: no gap from
+                    # starting the player again between them
+                    while i < len(parts):
+                        later = self.cache.get(parts[i]) or self.ready.get(parts[i])
+                        both = later and join_wavs(wav, later)
+                        if not both:
+                            break
+                        wav, i = both, i + 1
+                    if i < len(parts):
+                        nxt = pool.submit(self.make, parts[i])
                     self.play(wav)
             return True
         except Exception as e:
             self.log(f"voice: speaking failed: {e}")
             return False
+
+
+def join_wavs(a, b, gap_ms=SENTENCE_GAP_MS):
+    """WAV [a] then WAV [b] as one sound, the quiet at the end of [a] cut
+    down to [gap_ms] (a pause at a full stop, colon or semicolon). Unchanged
+    None if their formats differ or either can't be read."""
+    import io
+    import wave
+    try:
+        with wave.open(io.BytesIO(a)) as wa, wave.open(io.BytesIO(b)) as wb:
+            fa, fb = wa.getparams(), wb.getparams()
+            if (fa.nchannels, fa.sampwidth, fa.framerate) != (fb.nchannels, fb.sampwidth, fb.framerate) \
+                    or fa.sampwidth != 2:
+                raise ValueError("formats differ")
+            da, db = wa.readframes(fa.nframes), wb.readframes(fb.nframes)
+    except (wave.Error, EOFError, ValueError, TypeError):
+        return None
+    step = fa.nchannels * 2
+    end = len(da)
+    while end >= step and abs(int.from_bytes(da[end - step:end - step + 2], "little", signed=True)) < QUIET_LEVEL:
+        end -= step
+    keep = min(len(da), end + int(fa.framerate * gap_ms / 1000) * step)
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(fa.nchannels)
+        w.setsampwidth(2)
+        w.setframerate(fa.framerate)
+        w.writeframes(da[:keep] + db)
+    return out.getvalue()
 
 
 def sentences(text):
@@ -309,7 +350,8 @@ def pieces(text):
         cuts = re.split(r"(?<=[;:])\s+(?=[A-Za-z])", s)
         out.append(cuts[0])
         for c in cuts[1:]:
-            if len(out[-1].split()) < 3 and out[-1][-1] in ";:":
+            # no lone one- or two-word piece on either side of a cut
+            if len(c.split()) < 3 or (len(out[-1].split()) < 3 and out[-1][-1] in ";:"):
                 out[-1] += " " + c
             else:
                 out.append(c)
