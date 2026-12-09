@@ -13,12 +13,6 @@ __pycache__/
 status.txt
 *-log.txt
 
-# Local whisper.cpp build + models for testing BMO's ears (pi/setup-voice.sh)
+# Local whisper.cpp build + models for testing BMO's ears on a laptop (pi/setup-voice.sh)
 voice/
-
-# Voice training: datasets, previews, GPU work (training/README.md)
-training/dataset/
-training/preview/
-training/work/
-training/out/
-training/piper1-gpl/
+bmo-log.txt

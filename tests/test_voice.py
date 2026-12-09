@@ -67,7 +67,7 @@ class Detector(unittest.TestCase):
         _, bursts, _ = run(audio, ["one", "two"])
         self.assertEqual(len(bursts), 2)
         # The first burst holds the speech plus pre-roll and the silence that ended it.
-        self.assertAlmostEqual(bursts[0] / 2 / RATE, 1.2 + 0.3 + 0.8, delta=0.15)
+        self.assertAlmostEqual(bursts[0] / 2 / RATE, 1.2 + 0.3 + voice.END_SILENCE_MS / 1000, delta=0.15)
 
     def test_ignores_clicks_and_quiet(self):
         _, bursts, _ = run(noise(2000) + tone(60) + noise(2000), [])
@@ -154,6 +154,74 @@ class Flow(unittest.TestCase):
         v.set("answered", "hi")
         v.state["at"] -= (voice.HEARD_SHOW_S + 1) * 1000
         self.assertEqual(v.snapshot()["state"], "idle")
+
+
+class LiveStream(io.BytesIO):
+    """Mic audio for run_live: then quiet until [done]() (or 5 s), then the end."""
+
+    def __init__(self, audio, done):
+        super().__init__(audio)
+        self.done, self.drained, self.until = done, 0, None
+
+    def drain(self):
+        self.drained += 1
+
+    def read(self, n):
+        out = super().read(n)
+        if len(out) == n:
+            time.sleep(0.003)  # ten times faster than real time
+            return out
+        self.until = self.until or time.time() + 5
+        if self.done() or time.time() > self.until:
+            return b""
+        time.sleep(0.005)
+        return b"\0" * n
+
+
+class Live(unittest.TestCase):
+    def test_find_wake_after_other_talk(self):
+        self.assertEqual(voice.find_wake("I'll grab coffee. Hey BMO, what's the weather?"),
+                         (True, "what's the weather?"))
+        self.assertEqual(voice.find_wake("Hey BMO. When's the next G?"), (True, "When's the next G?"))
+        self.assertFalse(voice.find_wake("They saw it. A big one.")[0])
+
+    def test_merge_keeps_the_newest(self):
+        second = RATE * 2
+        bursts = [b"\1" * 8 * second, b"\2" * 3 * second, b"\3" * 2 * second]
+        merged = voice.merge_bursts(bursts)
+        self.assertFalse(merged.startswith(b"\1"))      # the oldest didn't fit
+        self.assertTrue(merged.startswith(b"\2") and merged.endswith(b"\3"))
+        long = voice.merge_bursts([b"\4" * 9 * second])  # one burst always goes, trimmed to its start
+        self.assertEqual(len(long), voice.WAKE_LISTEN_S * second)
+
+    def test_question_after_a_pause_is_not_lost(self):
+        """'Hey BMO' ... 'what's the weather', the second said while whisper
+        is still on the first: no beep, and the question is answered."""
+        said, beeps, answers = ["Hey BMO.", "What's the weather?"], [], []
+
+        def transcribe(pcm):
+            time.sleep(0.3)  # slow, like the Pi
+            return said.pop(0)
+        v = voice.Voice(transcribe, play=beeps.append, log=lambda m: None,
+                        answer=lambda q: answers.append(q) or "Sunny.")
+        audio = noise(500) + tone(700) + noise(700) + tone(900) + noise(1000)
+        v.run_live(LiveStream(audio, done=lambda: bool(answers) and not v.busy))
+        self.assertEqual(answers, ["What's the weather?"])
+        self.assertEqual(beeps, [])
+
+    def test_catches_up_on_a_backlog(self):
+        """Talk piled up while whisper was busy is understood in one go."""
+        calls, answers = [], []
+
+        def transcribe(pcm):
+            calls.append(len(pcm))
+            time.sleep(0.5 if len(calls) == 1 else 0.05)
+            return "On the news tonight." if len(calls) == 1 else "Blah blah. Hey BMO, what time is it?"
+        v = voice.Voice(transcribe, log=lambda m: None, answer=lambda q: answers.append(q) or "Noon.")
+        audio = noise(500) + b"".join(tone(400) + noise(700) for _ in range(4)) + noise(1000)
+        v.run_live(LiveStream(audio, done=lambda: bool(answers) and not v.busy))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(answers, ["what time is it?"])
 
 
 class Prompt(unittest.TestCase):

@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 User=__USER__
 Environment=TRANSIT_CONFIG=/boot/transit-display/config.json
-# BMO's ears (whisper.cpp + model), installed by pi/setup-voice.sh.
+# BMO's ears (whisper.cpp + model) and voice (Piper), installed by pi/setup-voice.sh.
 Environment=BMO_VOICE_DIR=/opt/bmo-voice
 ExecStart=/usr/bin/python3 /boot/transit-display/server/display_server.py --port 8080
 Restart=always

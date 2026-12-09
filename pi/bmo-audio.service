@@ -1,0 +1,11 @@
+[Unit]
+Description=BMO audio HAT (WM8960): mics and speaker on
+After=sound.target
+Before=transit-display.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /boot/transit-display/pi/audio-hat.sh
+
+[Install]
+WantedBy=multi-user.target

@@ -2,11 +2,15 @@
 Description=BMO voice setup (builds whisper.cpp once; needs internet)
 After=network-online.target
 Wants=network-online.target
-ConditionPathExists=!/opt/bmo-voice/.done
+ConditionPathExists=!/opt/bmo-voice/.done-v6
+# Try again (a minute later) if it fails, without giving up.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
 TimeoutStartSec=infinity
+Restart=on-failure
+RestartSec=60
 Nice=10
 ExecStart=/bin/bash /boot/transit-display/pi/setup-voice.sh
 StandardOutput=append:/boot/transit-display/voice-setup-log.txt

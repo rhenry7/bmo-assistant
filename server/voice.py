@@ -5,7 +5,7 @@ with a simple loudness detector, and transcribes each one with whisper.cpp
 (`whisper-cli`, built by pi/setup-voice.sh). A burst that starts with
 "Hey BMO" wakes BMO: the rest of it is the question ("Hey BMO, what's the
 weather?"), or, if you stopped after "Hey BMO", BMO beeps and the next thing
-you say is the question. BMO then answers out loud (answers.py, speak.py).
+you say is the question. BMO then answers out loud (brain.py, speak.py).
 
 There is no trained wake-word model: whisper only runs when someone is
 talking, and is primed to spell the name "BMO".
@@ -40,15 +40,19 @@ NOISE_RATIO = 3.0
 MIN_RMS = 250
 START_FRAMES = 3           # 90 ms of speech starts a burst
 PRE_ROLL_FRAMES = 10       # keep 300 ms from before it started
-END_SILENCE_MS = 800       # this much quiet ends it
+END_SILENCE_MS = 600       # this much quiet ends it (a longer pause is fine: see on_burst)
 MAX_BURST_MS = 10_000
 MIN_SPEECH_MS = 200        # bursts with less actual speech (a click, a cough) are dropped
 
-ASK_TIMEOUT_S = 8          # after a bare "Hey BMO", wait this long for the question
+ASK_TIMEOUT_S = 10         # after a bare "Hey BMO", wait this long for the question to start
+WAKE_LISTEN_S = 6          # waiting for "Hey BMO": only a burst's first 6 s are understood
+CATCH_UP_S = 10            # bursts that piled up while whisper was busy: the newest this much, at once
 HEARD_SHOW_S = 8           # how long the board shows the answer afterwards
 DONT_KNOW = "I don't know that one yet. Ask me about the weather, the trains, or the game!"
 THINKING_AFTER_S = 1.2     # play a "let me think" clip if an answer takes longer
 THINKING_EVERY_S = 5
+MIC_LOG_S = 300            # log the mic's loudest level this often
+LOG_MAX_BYTES = 2_000_000
 
 
 class Sounds:
@@ -90,6 +94,33 @@ def split_wake(text):
     return True, text[m.end():].strip()
 
 
+def find_wake(text):
+    """split_wake, also after the first sentence: bursts heard together read
+    like "I'll grab coffee. Hey BMO, what's the weather?"."""
+    parts = re.split(r"(?<=[.!?])\s+", text or "")
+    for i in range(len(parts)):
+        woke, rest = split_wake(parts[i])
+        if woke:
+            return True, " ".join([rest, *parts[i + 1:]]).strip()
+    return False, ""
+
+
+def merge_bursts(bursts, asking=False):
+    """One clip from bursts that piled up: the newest first, up to CATCH_UP_S
+    (when nobody has asked yet, only each one's start: "Hey BMO" would be there),
+    in the order they were said, a quarter second of quiet between them."""
+    gap = b"\0" * (RATE // 4 * 2)
+    kept, total = [], 0
+    for pcm in reversed(bursts):
+        if not asking:
+            pcm = pcm[:WAKE_LISTEN_S * RATE * 2]
+        if kept and total + len(pcm) > CATCH_UP_S * RATE * 2:
+            break
+        kept.insert(0, pcm)
+        total += len(pcm) + len(gap)
+    return gap.join(kept)
+
+
 def clean_transcript(text):
     """Whisper's text without its bracketed noises ("[BLANK_AUDIO]", "(wind)")."""
     text = re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*", " ", text or "")
@@ -107,6 +138,7 @@ class SpeechDetector:
     """Feed it 30 ms frames; it returns each finished burst of speech (bytes)."""
 
     def __init__(self):
+        self.level = 0.0       # the last frame's loudness, for the mic-level log
         self.noise = None
         self.pre = []
         self.burst = None
@@ -119,6 +151,7 @@ class SpeechDetector:
 
     def feed(self, frame):
         level = rms(frame)
+        self.level = level
         loud = level > self.threshold()
         if not loud:
             # Follow the background noise slowly, only while it's quiet.
@@ -176,19 +209,35 @@ def beep_wav(freq=880, ms=140, volume=0.3):
 class Whisper:
     """Runs whisper-cli on a burst of speech and returns the text."""
 
-    def __init__(self, binary, model, threads=4, prompt=WHISPER_PROMPT):
+    def __init__(self, binary, model, threads=4, prompt=WHISPER_PROMPT, audio_ctx="auto"):
         self.binary = binary
         self.model = model
         self.threads = threads
         self.prompt = prompt
+        self.audio_ctx = audio_ctx
+
+    def context(self, pcm):
+        """Whisper always works through a 30-second window (1500 steps, 50 a
+        second) however short the clip; a smaller one that still covers the
+        clip, with room to spare, is several times faster on a Pi. "auto":
+        sized to the clip; 0: the full window; a number: that size."""
+        if self.audio_ctx == "auto":
+            seconds = len(pcm) / 2 / RATE
+            return min(1500, max(512, int(seconds * 50) + 128))
+        return int(self.audio_ctx or 0)
 
     def __call__(self, pcm):
+        ctx = self.context(pcm)
         with tempfile.NamedTemporaryFile(suffix=".wav") as f:
             f.write(to_wav(pcm))
             f.flush()
             out = subprocess.run(
                 [self.binary, "-m", self.model, "-f", f.name, "-l", "en", "-t", str(self.threads),
-                 "-nt", "-np", "--prompt", self.prompt],
+                 "-nt", "-np", "--prompt", self.prompt, *(["-ac", str(ctx)] if ctx else []),
+                 # Greedy decoding, no retries: whisper-cli otherwise searches
+                 # 5 ways at once and retries "unsure" clips at higher
+                 # temperatures, several times the work for a short question.
+                 "-bs", "1", "-bo", "1", "-nf"],
                 capture_output=True, text=True, timeout=60,
             )
         if out.returncode != 0:
@@ -227,6 +276,9 @@ class Voice:
         self.lock = threading.Lock()
         self.state = {"state": "idle", "text": "", "question": "", "at": 0}
         self.waiting_since = None   # set after a bare "Hey BMO"
+        self.busy = False           # working on a burst
+        self.heard_at = None        # when the burst being answered ended
+        self.more_speech = lambda: False  # run_live: has the mic more speech waiting?
 
     def set(self, state, text="", question=""):
         with self.lock:
@@ -240,8 +292,10 @@ class Voice:
         return s
 
     def respond(self, question):
-        """Works out the answer, says it, then leaves it on screen."""
+        """Works out the answer and says it. Returns it. The face shows
+        "thinking" until the sound starts, then "speaking" until it ends."""
         self.log(f"voice: question {question!r}")
+        asked = time.time()
         self.set("thinking", question, question)
         try:
             reply = self.think(question) or DONT_KNOW
@@ -250,14 +304,27 @@ class Voice:
             reply = "Oops, something went wrong. Try again?"
         self.log(f"voice: answer {reply!r}")
         if self.speak:
-            self.set("speaking", reply, question)
-            self.speak(reply)
+            def sound_starts():
+                stopped = f", {time.time() - self.heard_at:.1f} s after you stopped talking" if self.heard_at else ""
+                self.log(f"voice: speaking {time.time() - asked:.1f} s after the question{stopped}")
+                self.set("speaking", reply, question)
+            try:
+                if getattr(self.speak, "takes_on_start", False):
+                    self.speak(reply, on_start=sound_starts)
+                else:
+                    sound_starts()
+                    self.speak(reply)
+            except Exception as e:  # no sound shouldn't lose the answer
+                self.log(f"voice: speaking failed: {e}")
         self.set("answered", reply, question)
+        return reply
 
     def clip(self, kind):
         """Plays one of BMO's clips of [kind]; False if there are none."""
         wav = self.sounds.pick(kind) if self.sounds else None
         if wav:
+            if kind == "greeting":
+                self.log("voice: playing the greeting")
             self.play(wav)
         return bool(wav)
 
@@ -274,20 +341,31 @@ class Voice:
                     self.clip("thinking")
                     wait = THINKING_EVERY_S
 
-    def on_burst(self, pcm):
-        """One burst of speech: wake up, or take the question if awake.
-        Returns True when BMO made a sound (so the mic's backlog is dropped)."""
+    def on_burst(self, pcm, merged=False):
+        """One burst of speech (or several, [merged]): wake up, or take the
+        question if awake. Returns True when BMO made a sound (so the mic's
+        backlog is dropped)."""
         asking = self.waiting_since is not None
+        if self.heard_at is None or not merged:
+            self.heard_at = time.time()
         if asking:
             self.set("thinking")
+        if not asking and not merged and len(pcm) > WAKE_LISTEN_S * RATE * 2:
+            # A long burst while nobody's asked BMO anything is usually a TV or
+            # a conversation: "Hey BMO" would be at the start, so only that
+            # part is worth the Pi's time (whisper is slow on it).
+            pcm = pcm[:WAKE_LISTEN_S * RATE * 2]
+        started = time.time()
         try:
             text = clean_transcript(self.transcribe(pcm))
+            self.log(f"voice: {len(pcm) / 2 / RATE:.1f} s of speech understood in {time.time() - started:.1f} s")
         except Exception as e:  # a bad burst shouldn't stop BMO listening
             self.log(f"voice: transcribe failed: {e}")
             if asking:
                 self.waiting_since = None
                 self.set("idle")
             return False
+        self.log(f"voice: heard {text!r}")
         if asking:
             woke, rest = split_wake(text)
             question = rest if woke else text
@@ -298,39 +376,124 @@ class Voice:
             self.waiting_since = None
             self.respond(question)
             return True
-        woke, question = split_wake(text)
+        woke, question = find_wake(text) if merged else split_wake(text)
         if not woke:
             return False
         self.log(f"voice: woke ({text!r})")
         if question:
             self.respond(question)
+        elif self.more_speech():
+            # "Hey BMO ... what's the weather": the question came while whisper
+            # was on "Hey BMO". No beep (it would throw the question away).
+            self.waiting_since = time.time()
+            self.set("listening")
+            return False
         else:
             self.waiting_since = time.time()
             self.set("listening")
             self.play(beep_wav())
         return True
 
-    def tick(self):
-        """Gives up on a question that never came."""
-        if self.waiting_since and time.time() - self.waiting_since > ASK_TIMEOUT_S:
+    def tick(self, talking=False):
+        """Gives up on a question that never came (not while someone's talking:
+        that may be the question, or while BMO's working on what it heard)."""
+        if self.waiting_since and not talking and not self.busy and time.time() - self.waiting_since > ASK_TIMEOUT_S:
             self.waiting_since = None
             self.set("idle")
 
+    def run_live(self, stream):
+        """Listens to the mic in real time while another thread understands
+        what it heard. Bursts that come in while whisper is busy (a TV, or the
+        question after "Hey BMO") wait, and are then understood together, so
+        BMO never falls behind the room."""
+        lock = threading.Condition()
+        pending = []              # (bursts not understood yet)
+        live = {"detector": SpeechDetector(), "reset": False, "stop": False}
+        self.more_speech = lambda: bool(pending) or live["detector"].in_speech
+
+        def understand():
+            while True:
+                with lock:
+                    while not pending and not live["stop"]:
+                        lock.wait()
+                    if live["stop"]:
+                        return
+                    bursts, ended = [b for b, _ in pending], pending[-1][1]
+                    pending.clear()
+                    self.busy = True
+                try:
+                    if len(bursts) > 1:
+                        self.log(f"voice: catching up on {len(bursts)} bursts at once")
+                    self.heard_at = ended
+                    made_sound = self.on_burst(merge_bursts(bursts, self.waiting_since is not None), merged=True)
+                except Exception as e:  # never stop listening
+                    self.log(f"voice: {e}")
+                    made_sound = False
+                with lock:
+                    self.busy = False
+                    self.heard_at = None
+                    if made_sound:
+                        # What the mic caught meanwhile is BMO's own beep or
+                        # voice: the listening thread throws it away.
+                        live["reset"] = True
+                        while live["reset"] and not live["stop"]:
+                            lock.wait()
+
+        worker = threading.Thread(target=understand, daemon=True, name="understand")
+        worker.start()
+        loudest, since = 0.0, time.time()
+        try:
+            while True:
+                frame = stream.read(FRAME * 2)
+                if len(frame) < FRAME * 2:
+                    return
+                with lock:
+                    if live["reset"]:
+                        stream.drain()
+                        pending.clear()
+                        live["detector"] = SpeechDetector()
+                        live["reset"] = False
+                        lock.notify_all()
+                    detector = live["detector"]
+                    burst = detector.feed(frame)
+                    if burst:
+                        pending.append((burst, time.time() - END_SILENCE_MS / 1000))
+                        lock.notify_all()
+                loudest = max(loudest, detector.level)
+                if time.time() - since >= MIC_LOG_S:
+                    self.log(f"voice: mic level over {MIC_LOG_S // 60} min: loudest {loudest:.0f}, "
+                             f"background {detector.noise or 0:.0f}, speech needs {detector.threshold():.0f}")
+                    loudest, since = 0.0, time.time()
+                self.tick(detector.in_speech)
+        finally:
+            with lock:
+                live["stop"] = True
+                lock.notify_all()
+            self.more_speech = lambda: False
+
     def run_stream(self, stream, realtime=True):
-        """Reads raw 16 kHz mono audio from [stream] until it ends."""
+        """Reads raw 16 kHz mono audio from [stream] until it ends (one burst
+        at a time; run_live is the mic's real-time version)."""
         detector = SpeechDetector()
+        loudest, since = 0.0, time.time()
         while True:
             frame = stream.read(FRAME * 2)
             if len(frame) < FRAME * 2:
                 return
             burst = detector.feed(frame)
+            loudest = max(loudest, detector.level)
+            if realtime and time.time() - since >= MIC_LOG_S:
+                # Is the mic hearing anything? (Speech has to beat the threshold.)
+                self.log(f"voice: mic level over {MIC_LOG_S // 60} min: loudest {loudest:.0f}, "
+                         f"background {detector.noise or 0:.0f}, speech needs {detector.threshold():.0f}")
+                loudest, since = 0.0, time.time()
             if burst and self.on_burst(burst) and hasattr(stream, "drain"):
                 # Don't listen to what the mic caught while BMO was beeping
                 # or talking (its own voice).
                 stream.drain()
                 detector = SpeechDetector()
             if realtime:
-                self.tick()
+                self.tick(detector.in_speech)
 
     def run_mic(self, device):
         """Listens forever, restarting the recorder if the mic goes away."""
@@ -339,7 +502,7 @@ class Voice:
             self.log(f"voice: listening on {device} ({cmd[0]})")
             try:
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                self.run_stream(Buffered(proc.stdout))
+                self.run_live(Buffered(proc.stdout))
                 err = proc.stderr.read().decode(errors="replace").strip()
                 proc.wait()
                 self.log(f"voice: {cmd[0]} stopped ({proc.returncode}): {err[-200:]}")
@@ -403,7 +566,7 @@ def aplay(device):
     def play(wav):
         try:
             out(wav)
-        except (OSError, subprocess.SubprocessError) as e:
+        except Exception as e:  # no sound shouldn't stop BMO
             print(f"voice: sound failed: {e}", flush=True)
     return play
 
@@ -416,16 +579,21 @@ def start(config, root, answer=None):
         return None
     home = Path(cfg.get("dir") or os.environ.get("BMO_VOICE_DIR") or root / "voice")
     binary = cfg.get("whisper") or str(home / "whisper.cpp/build/bin/whisper-cli")
-    model = cfg.get("model") or str(home / "models/ggml-tiny.en.bin")
+    # The faster of the two speech models on this Pi, as setup-voice.sh measured.
+    chosen = home / "whisper-model"
+    name = chosen.read_text().strip() if chosen.exists() else "ggml-tiny.en.bin"
+    model = cfg.get("model") or str(home / "models" / name)
     if not (os.path.exists(binary) and os.path.exists(model)) or not (shutil.which("arecord") or shutil.which("rec")):
-        print(f"voice: off (no whisper-cli/model in {home}, or no arecord/rec); run pi/setup-voice.sh", flush=True)
+        file_log(Path(root) / "bmo-log.txt")(
+            f"voice: off (no whisper-cli/model in {home}, or no arecord/rec); run pi/setup-voice.sh")
         return None
     mic = cfg.get("mic", "auto")
     speaker = cfg.get("speaker", "auto")
     mic = find_usb_device("mic") if mic == "auto" else mic
     speaker = find_usb_device("speaker") if speaker == "auto" else speaker
-    log = lambda m: print(m, flush=True)  # noqa: E731
-    voice = Voice(Whisper(binary, model, cfg.get("threads", 4), whisper_prompt(config)),
+    log = file_log(root / "bmo-log.txt")
+    voice = Voice(Whisper(binary, model, cfg.get("threads", 4), whisper_prompt(config),
+                          cfg.get("audioCtx", "auto")),
                   play=aplay(speaker) if cfg.get("beep", True) else None,
                   log=log, answer=answer, speak=make_speaker(cfg, home, speaker, log),
                   sounds=Sounds(cfg.get("sounds") or root / "sounds") if cfg.get("clips", True) else None)
@@ -437,19 +605,43 @@ def start(config, root, answer=None):
     return voice
 
 
+def file_log(path):
+    """Prints, and also appends to [path] when it can. (On the Pi the board
+    can't write to /boot: bmo-logs.timer copies the journal there instead.)"""
+    lock = threading.Lock()
+
+    def log(message):
+        print(message, flush=True)
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n"
+        try:
+            with lock:
+                if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
+                    path.write_text(path.read_text()[-LOG_MAX_BYTES // 2:])
+                with open(path, "a") as f:
+                    f.write(line)
+        except OSError:
+            pass
+    return log
+
+
 def make_speaker(cfg, home, device, log):
     """BMO's voice (Piper), or None if it isn't installed: answers are then only shown."""
     import speak
-    piper = cfg.get("piper") or str(home / "piper/piper")
+    # bmo-tts: what setup-voice.sh found works here (Piper, or espeak-ng).
+    tts = home / "bmo-tts"
+    piper = cfg.get("piper") or str(tts if tts.exists() else home / "piper/piper")
     model = cfg.get("voiceModel") or str(home / f"models/{cfg.get('voiceName', speak.DEFAULT_VOICE)}.onnx")
     if not (os.path.exists(piper.split()[0]) and os.path.exists(model)):
         log(f"voice: BMO won't talk (no Piper or voice in {home}); answers are shown only")
         return None
     default_voice = cfg.get("voiceName", speak.DEFAULT_VOICE) == speak.DEFAULT_VOICE
     speaker = cfg.get("speaker_id", speak.DEFAULT_SPEAKER if default_voice else None)
-    return speak.Speaker(piper.split(), model, speak.player(device),
-                         pitch=cfg.get("pitch", speak.DEFAULT_PITCH), log=log,
-                         speaker=speaker, effect=cfg.get("effect"))
+    voice = speak.Speaker(piper.split(), model, speak.player(device),
+                          pitch=cfg.get("pitch", speak.DEFAULT_PITCH), log=log,
+                          speaker=speaker, effect=cfg.get("effect"))
+    import threading
+    threading.Thread(target=voice.warm_up, daemon=True).start()
+    return voice
 
 
 def main():
@@ -476,16 +668,17 @@ def main():
         print(f"  heard: {text!r}")
         return text
 
-    import answers
+    import brain
     cfg = json.loads(Path(a.config).read_text()) if a.config else {}
     snap = json.loads(Path(a.state).read_text()) if a.state else {}
+    bmo = brain.Brain(lambda: snap, cfg)
     speaker = None
     if a.speak:
         import speak
         speaker = speak.Speaker(["voice/.venv/bin/python", "-m", "piper"],
                                 f"voice/models/{speak.DEFAULT_VOICE}.onnx", speak.player(),
                                 speaker=speak.DEFAULT_SPEAKER)
-    voice = Voice(transcribe, answer=lambda q: answers.answer(q, snap, cfg), speak=speaker)
+    voice = Voice(transcribe, answer=bmo.answer, speak=speaker)
     voice.run_stream(io.BytesIO(pcm), realtime=False)
     print("final state:", voice.snapshot())
 

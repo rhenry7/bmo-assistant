@@ -1,0 +1,6 @@
+[Unit]
+Description=Copy BMO's voice log to the card (bmo-log.txt, readable on a Mac)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /boot/transit-display/pi/bmo-logs.sh

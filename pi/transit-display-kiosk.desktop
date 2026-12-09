@@ -1,4 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Transit Display
+Name=BMO
+Comment=Open the board full-screen (press and hold it for 5 s to close it again)
+Categories=Utility;
 Exec=/bin/bash /boot/transit-display/pi/kiosk.sh

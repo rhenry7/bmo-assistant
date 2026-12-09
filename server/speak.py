@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 
 DEFAULT_VOICE = "en_GB-semaine-medium"   # four speakers; BMO is Poppy (young, British, cheerful)
@@ -87,7 +88,11 @@ def player(device="default"):
     """Plays WAV bytes to the end: aplay on the Pi, afplay on a Mac."""
     def play(wav_bytes):
         if shutil.which("aplay"):
-            subprocess.run(["aplay", "-D", device, "-q", "-"], input=wav_bytes, timeout=120)
+            out = subprocess.run(["aplay", "-D", device, "-q", "-"], input=wav_bytes,
+                                 capture_output=True, timeout=120)
+            if out.returncode != 0:
+                raise RuntimeError(f"aplay failed ({out.returncode}): "
+                                   f"{out.stderr.decode(errors='replace').strip()[-200:]}")
         elif shutil.which("afplay"):
             with tempfile.NamedTemporaryFile(suffix=".wav") as f:
                 f.write(wav_bytes)
@@ -96,7 +101,91 @@ def player(device="default"):
     return play
 
 
+class LivePiper:
+    """One Piper process kept running, so the voice isn't loaded again for every
+    sentence (a second or two on a Pi). The Piper binary reads a line of text
+    at a time and, with --output_dir, prints the path of each WAV it writes.
+    Anything odd and the caller falls back to running Piper once per sentence."""
+
+    def __init__(self, cmd, model, pitch=DEFAULT_PITCH, speaker=None, log=print):
+        import threading
+        self.args = [*cmd, "--model", model, "--length_scale", f"{pitch:.3f}",
+                     *(["--speaker", str(speaker)] if speaker is not None else [])]
+        self.log = log
+        self.dir = tempfile.mkdtemp(prefix="bmo-tts-")
+        self.proc = None
+        self.lines = None
+        self.lock = threading.Lock()
+
+    def start(self):
+        import queue
+        import threading
+        self.proc = subprocess.Popen([*self.args, "--output_dir", self.dir],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        self.lines = queue.Queue()
+        out, lines = self.proc.stdout, self.lines
+
+        def read():
+            for line in out:
+                lines.put(line.strip())
+            lines.put(None)
+        threading.Thread(target=read, daemon=True).start()
+
+    def stop(self):
+        if self.proc:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+        self.proc = None
+
+    def __call__(self, text, timeout=30):
+        """WAV bytes of [text] (not yet pitched)."""
+        import os
+        import queue
+        with self.lock:
+            if not self.proc or self.proc.poll() is not None:
+                self.start()
+            try:
+                self.proc.stdin.write(" ".join(text.split()) + "\n")
+                self.proc.stdin.flush()
+                path = self.lines.get(timeout=timeout)
+            except (OSError, ValueError, queue.Empty) as e:
+                self.stop()
+                raise RuntimeError(f"live piper: {e or 'no answer'}")
+            if not path or not path.endswith(".wav"):
+                self.stop()
+                raise RuntimeError(f"live piper said {path!r}")
+            try:
+                data = open(path, "rb").read()
+            finally:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            if not data.startswith(b"RIFF"):
+                raise RuntimeError("live piper wrote no WAV")
+            return data
+
+
+def is_piper_binary(cmd):
+    """True for the Piper program (or setup-voice.sh's wrapper around it), which
+    can stay running; not the espeak-ng stand-in or the Python package."""
+    if len(cmd) != 1:
+        return False
+    try:
+        head = open(cmd[0], "rb").read(400)
+    except OSError:
+        return False
+    if head.startswith(b"#!"):
+        return b"with Piper" in head
+    return cmd[0].endswith("piper")
+
+
 class Speaker:
+    takes_on_start = True  # voice.py: call(text, on_start=...) when the sound starts
+
     def __init__(self, cmd, model, play, pitch=DEFAULT_PITCH, log=print, speaker=None, effect=None):
         self.cmd = cmd
         self.model = model
@@ -105,20 +194,53 @@ class Speaker:
         self.log = log
         self.speaker = speaker
         self.effect = effect
+        self.live = LivePiper(cmd, model, pitch, speaker, log) if is_piper_binary(cmd) else None
+        self.cache = {}  # the last few things said, ready to say again at once
+
+    def warm_up(self):
+        """Loads the voice now, so the first answer doesn't wait for it."""
+        if self.live:
+            try:
+                started = time.time()
+                self.live("Hi.")
+                self.log(f"voice: Piper is ready ({time.time() - started:.1f} s to load)")
+            except Exception as e:
+                self.log(f"voice: keeping Piper running didn't work ({e}); starting it per sentence")
+                self.live = None
 
     def make(self, text):
-        return synthesize(self.cmd, self.model, text, self.pitch, self.speaker, self.effect)
+        if text in self.cache:
+            return self.cache[text]
+        wav = None
+        if self.live:
+            try:
+                raw = self.live(text)
+                wav = repitch(console(raw) if self.effect == "console" else raw, self.pitch)
+            except Exception as e:
+                self.log(f"voice: {e}; making this one the slow way")
+        if wav is None:
+            wav = synthesize(self.cmd, self.model, text, self.pitch, self.speaker, self.effect)
+        if len(self.cache) >= 40:
+            self.cache.pop(next(iter(self.cache)))
+        self.cache[text] = wav
+        return wav
 
-    def __call__(self, text):
+    def __call__(self, text, on_start=None):
         """Says [text] a sentence at a time (the next one is made while this one
-        plays, so BMO starts talking sooner); returns once it's finished."""
+        plays, so BMO starts talking sooner); returns once it's finished.
+        [on_start] is called just before the first sound plays."""
         from concurrent.futures import ThreadPoolExecutor
         parts = sentences(text)
         try:
             with ThreadPoolExecutor(max_workers=1) as pool:
+                started = time.time()
                 nxt = pool.submit(self.make, parts[0])
                 for i in range(len(parts)):
                     wav = nxt.result()
+                    if i == 0:
+                        self.log(f"voice: first sentence made in {time.time() - started:.1f} s")
+                        if on_start:
+                            on_start()
                     if i + 1 < len(parts):
                         nxt = pool.submit(self.make, parts[i + 1])
                     self.play(wav)

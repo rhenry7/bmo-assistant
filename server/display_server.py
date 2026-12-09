@@ -3,15 +3,26 @@
 
 Serves the board (web/) and /api/state: live subway arrivals and alerts from
 the MTA's free real-time feeds, B38-style bus arrivals from MTA Bus Time
-(needs a free key in config.json), and weather from Open-Meteo (free, no key).
-Feeds are refreshed in the background, so the page always gets an instant
-answer, and the last good data is kept if a feed fails.
+(needs a free key in config.json), weather from Open-Meteo and scores from
+ESPN (both free, no key). Feeds are refreshed in the background, so the page
+always gets an instant answer, and the last good data is kept if a feed fails.
+
+Also BMO's brain (brain.py) and ears (voice.py):
+  GET  /api/voice        what BMO is doing (listening, thinking, the answer)
+  GET  /api/ask?q=...    ask BMO a question in text (also POST {"q": ...});
+                         &quiet=1: answer without showing or saying it
+
+The board's settings page (from the Pi itself only):
+  POST /api/volume {"volume": 0-100}   speaker volume (kept across restarts)
+  POST /api/shutdown                   shuts the Pi down
 
 Run:  python3 server/display_server.py [--port 8080]
 """
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -29,7 +40,7 @@ sys.path.insert(0, str(ROOT / "vendor"))
 os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
 from google.transit import gtfs_realtime_pb2  # noqa: E402
 sys.path.insert(0, str(ROOT / "server"))
-import answers as bmo_answers  # noqa: E402
+import brain as bmo_brain  # noqa: E402
 import voice as bmo_voice  # noqa: E402
 WEB = ROOT / "web"
 # On the Pi, settings live on the card's boot partition (editable from a Mac):
@@ -83,6 +94,8 @@ class State:
         self.subway = {}      # (stop+direction) -> [epoch ms]
         self.buses = {}       # stop -> [epoch ms] (None = no key)
         self.alerts = []
+        self.planned = []     # planned work starting in the next 3 days
+        self.standings = {}   # team id -> {record, standing, wins, losses, ties}
         self.weather = None
         self.sports = []
         self.updated = 0
@@ -138,6 +151,7 @@ class State:
         routes = {s["route"] for s in CONFIG["subway"]} | {b["route"] for b in CONFIG["buses"]}
         now = time.time()
         alerts = []
+        planned = []
         for url in (SUBWAY_ALERTS, BUS_ALERTS):
             try:
                 feed = json.loads(get(url))
@@ -151,42 +165,82 @@ class State:
                 if not hit:
                     continue
                 periods = a.get("active_period") or [{}]
-                if not any(p.get("start", 0) <= now <= (p.get("end") or now + 1) for p in periods):
-                    continue  # planned work for another day
                 text = next((t.get("text", "") for t in a.get("header_text", {}).get("translation", [])
                              if t.get("language", "en") in ("en", "")), "")
-                if text:
-                    alerts.append({"routes": hit, "text": " ".join(text.split())})
+                if not text:
+                    continue
+                text = " ".join(text.split())
+                if any(p.get("start", 0) <= now <= (p.get("end") or now + 1) for p in periods):
+                    alerts.append({"routes": hit, "text": text})
+                else:
+                    # Planned work for another day: kept (separately) when it
+                    # starts in the next 3 days, for "is the G running this weekend?".
+                    soon = [p for p in periods if now < p.get("start", 0) <= now + 3 * 86400]
+                    if soon:
+                        start = min(p["start"] for p in soon)
+                        end = next((p.get("end") for p in soon if p["start"] == start), None)
+                        planned.append({"routes": hit, "text": text, "start": start * 1000,
+                                        "end": end * 1000 if end else None})
         with self.lock:
             self.alerts = alerts[:4]
+            self.planned = sorted(planned, key=lambda a: a["start"])[:6]
 
     def fetch_weather(self):
         loc = CONFIG["location"]
         q = urllib.parse.urlencode({
             "latitude": loc["lat"], "longitude": loc["lon"],
-            "current": "temperature_2m,weather_code",
-            "hourly": "precipitation_probability,weather_code",
-            "daily": "temperature_2m_max,temperature_2m_min",
-            "temperature_unit": "fahrenheit", "timezone": "America/New_York", "forecast_days": 1,
+            "current": "temperature_2m,weather_code,apparent_temperature,wind_speed_10m",
+            "hourly": "precipitation_probability,weather_code,temperature_2m",
+            "daily": "temperature_2m_max,temperature_2m_min,weather_code,precipitation_probability_max,"
+                     "sunrise,sunset",
+            "temperature_unit": "fahrenheit", "wind_speed_unit": "mph",
+            "timezone": "America/New_York", "forecast_days": 7, "past_days": 1,
         })
         w = json.loads(get(f"https://api.open-meteo.com/v1/forecast?{q}"))
-        icon, words = WEATHER.get(w["current"]["weather_code"], ("cloudy", ""))
-        hi, lo = w["daily"]["temperature_2m_max"][0], w["daily"]["temperature_2m_min"][0]
+        cur = w["current"]
+        today = cur["time"][:10]          # local date (the forecast's timezone)
+        hour_now = cur["time"][:13]
+        icon, words = WEATHER.get(cur["weather_code"], ("cloudy", ""))
+
+        d = w["daily"]
+        days = []
+        for i, date in enumerate(d["time"]):
+            code = d["weather_code"][i]
+            days.append({
+                "date": date, "hi": _round(d["temperature_2m_max"][i]), "lo": _round(d["temperature_2m_min"][i]),
+                "code": code, "icon": WEATHER.get(code, ("cloudy", ""))[0], "words": WEATHER.get(code, ("", ""))[1],
+                "rain": d["precipitation_probability_max"][i],
+                "sunrise": (d["sunrise"][i] or "")[11:16], "sunset": (d["sunset"][i] or "")[11:16],
+            })
+        td = next((x for x in days if x["date"] == today), days[0])
+
+        h = w["hourly"]
+        hourly = []
+        for t, p, code, temp in zip(h["time"], h["precipitation_probability"], h["weather_code"], h["temperature_2m"]):
+            if today <= t[:10]:
+                hourly.append({"t": t[:13], "rain": p or 0, "code": code, "temp": _round(temp)})
+        hourly = hourly[:24 * 3]          # today, tomorrow and the day after
+
+        # The board's line: rain later *today* only.
         nxt = "No rain expected today"
         rain_at = None
-        hour_now = datetime.now().strftime("%Y-%m-%dT%H")
-        for t, p in zip(w["hourly"]["time"], w["hourly"]["precipitation_probability"]):
-            if t[:13] >= hour_now and (p or 0) >= 50:
-                h = int(t[11:13])
-                label = "now" if t[:13] == hour_now else f"around {h % 12 or 12} {'AM' if h < 12 else 'PM'}"
-                nxt = f"Rain likely {label} ({p}%)"
-                rain_at = "now" if t[:13] == hour_now else f"{h % 12 or 12}{'AM' if h < 12 else 'PM'}"
+        for x in hourly:
+            if x["t"][:10] == today and x["t"] >= hour_now and x["rain"] >= 50:
+                hr = int(x["t"][11:13])
+                label = "now" if x["t"] == hour_now else f"around {hr % 12 or 12} {'AM' if hr < 12 else 'PM'}"
+                nxt = f"Rain likely {label} ({x['rain']}%)"
+                rain_at = "now" if x["t"] == hour_now else f"{hr % 12 or 12}{'AM' if hr < 12 else 'PM'}"
                 break
         with self.lock:
             self.weather = {
-                "temp": w["current"]["temperature_2m"], "icon": icon,
-                "summary": f"{words} · H {round(hi)}° L {round(lo)}°", "next": nxt,
-                "words": words, "hi": round(hi), "lo": round(lo), "rainAt": rain_at,
+                "temp": cur["temperature_2m"], "icon": icon,
+                "summary": f"{words} · H {td['hi']}° L {td['lo']}°", "next": nxt,
+                "words": words, "hi": td["hi"], "lo": td["lo"], "rainAt": rain_at,
+                # For BMO's answers:
+                "code": cur["weather_code"], "feelsLike": _round(cur.get("apparent_temperature")),
+                "wind": _round(cur.get("wind_speed_10m")), "today": today, "now": cur["time"],
+                "sunrise": td["sunrise"], "sunset": td["sunset"],
+                "days": days, "hourly": hourly,
             }
 
     def fetch_sports(self):
@@ -202,14 +256,42 @@ class State:
                 {g["date"] + g["opp"]: g for g in (summarize_game(e, t["team"]) for e in events) if g}.values(),
                 key=lambda g: g["date"],
             )
+            done = [g for g in games if g["state"] == "post"]
+            ahead = [g for g in games if g["state"] == "pre"]
             teams.append({
                 **{k: t[k] for k in ("name", "short", "icon", "color")},
+                "id": t["team"], "league": t["league"],
                 "live": next((g for g in games if g["state"] == "in"), None),
-                "last": next((g for g in reversed(games) if g["state"] == "post"), None),
-                "next": next((g for g in games if g["state"] == "pre"), None),
+                "last": done[-1] if done else None,
+                "next": ahead[0] if ahead else None,
+                "recent": done[-5:][::-1],       # newest first
+                "upcoming": ahead[:3],
+                **self.standings.get(t["team"], {}),
             })
         with self.lock:
             self.sports = teams
+
+    def fetch_standings(self):
+        """Record and place in the league, from ESPN's team page. A soccer team
+        listed under "soccer/all" needs its league in config ("standingsLeague":
+        "soccer/eng.1")."""
+        found = {}
+        for t in CONFIG.get("sports", []):
+            league = t.get("standingsLeague") or t["league"]
+            if league.endswith("/all"):
+                continue
+            team = json.loads(get(f"{ESPN}/{league}/teams/{t['team']}")).get("team", {})
+            items = (team.get("record") or {}).get("items") or []
+            total = next((i for i in items if i.get("type") == "total"), items[0] if items else {})
+            stats = {s.get("name"): s.get("value") for s in total.get("stats", [])}
+            found[t["team"]] = {
+                "record": total.get("summary"), "standing": team.get("standingSummary"),
+                "wins": _int(stats.get("wins")), "losses": _int(stats.get("losses")),
+                "ties": _int(stats.get("ties")), "points": _int(stats.get("points")),
+            }
+        with self.lock:
+            self.standings = found
+            self.sports = [{**s, **found.get(s.get("id"), {})} for s in self.sports]
 
     # ── What the page gets ──────────────────────────────────────
 
@@ -220,7 +302,8 @@ class State:
                 arrivals.append({
                     "kind": "subway", "route": s["route"], "dest": s["dest"],
                     "label": s.get("label") or f"{s['station']} → {s['dest']}",
-                    "from": s["station"],
+                    "from": s["station"], "direction": s["direction"], "walkMin": s.get("walkMin"),
+                    "aliases": s.get("aliases", []),
                     "times": self.subway.get(f"{s['stop']}{s['direction']}", []),
                 })
             for b in CONFIG["buses"]:
@@ -230,20 +313,36 @@ class State:
                     "label": b.get("label") or f"→ {b['dest']}",
                     "times": times or [],
                     "note": "Add a Bus Time key for live times" if times is None else None,
+                    "walkMin": b.get("walkMin"), "aliases": b.get("aliases", []),
                 })
             return {
                 "arrivals": arrivals, "weather": self.weather, "alerts": self.alerts,
                 "updatedAt": int(self.updated * 1000), "nightDim": CONFIG.get("nightDim"),
                 "errors": dict(ERRORS),
+                "fetchedAt": dict(FETCHED),
+                "plannedAlerts": self.planned,
                 "sports": self.sports,
                 "pageSeconds": CONFIG.get("pageSeconds", 20),
                 # false: stay on BMO's face, back to it 10 s after a swipe.
                 "autoAdvance": CONFIG.get("autoAdvance", False),
+                # true: draw the board upside down (screen mounted the other way up).
+                "flip": CONFIG.get("flip", False),
+                "restFace": CONFIG.get("restFace", "smile"),
             }
 
 
 # Last failure per source ("weather": "timed out"), for the status report.
 ERRORS = {}
+# Last success per source (epoch ms), so BMO can tell when its data is old.
+FETCHED = {}
+
+
+def _round(x):
+    return None if x is None else round(x)
+
+
+def _int(x):
+    return None if x is None else int(x)
 
 # After a failure (e.g. Wi-Fi not up yet at boot), try again this soon
 # instead of waiting the source's normal interval.
@@ -269,9 +368,12 @@ def summarize_game(e, team_id):
         "detail": st.get("shortDetail") or st.get("detail") or "",
         "date": e["date"],
         "opp": them["team"].get("abbreviation", "?"),
-        # Spoken by BMO ("the Pacers"); the board shows "opp".
+        # Spoken by BMO ("the Hornets"); the board shows "opp".
         "oppName": them["team"].get("shortDisplayName") or them["team"].get("displayName") or "",
         "home": us.get("homeAway") == "home",
+        "city": ((c.get("venue") or {}).get("address") or {}).get("city") or "",
+        "tv": next((b.get("media", {}).get("shortName") for b in c.get("broadcasts") or []
+                    if b.get("media", {}).get("shortName")), None),
         "us": score(us),
         "them": score(them),
         "comp": (e.get("league") or {}).get("abbreviation") or (e.get("league") or {}).get("name") or "",
@@ -285,6 +387,7 @@ def every(seconds, fn, name):
             try:
                 fn()
                 ERRORS.pop(name, None)
+                FETCHED[name] = int(time.time() * 1000)
                 wait = seconds
             except Exception as e:
                 print(f"{name} failed: {e}", flush=True)
@@ -296,23 +399,71 @@ def every(seconds, fn, name):
 
 class Handler(SimpleHTTPRequestHandler):
     state: State = None
+    brain = None
     voice = None
+    volume = None
+
+    def send_json(self, data, code=200):
+        body = json.dumps(data).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def ask(self, question, quiet=False):
+        """A typed question: answered like a spoken one (shown under BMO's face,
+        and said out loud when BMO has a voice). quiet: just the answer."""
+        question = (question or "").strip()[:300]
+        if not question:
+            return self.send_json({"error": "ask with ?q=your question"}, 400)
+        answer = self.brain.answer(question) if quiet else self.voice.respond(question)
+        self.send_json({"question": question, "answer": answer, **self.brain.last_debug()})
+
+    def do_POST(self):
+        if self.path.split("?")[0] == "/api/ask":
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                q = json.loads(self.rfile.read(min(n, 10_000)) or b"{}").get("q")
+            except (ValueError, AttributeError):
+                return self.send_json({"error": "send JSON like {\"q\": \"will it rain?\"}"}, 400)
+            return self.ask(q)
+        # Press-and-hold on the board: close the full-screen browser so the
+        # Raspberry Pi desktop shows (e.g. to change Wi-Fi). Only from the Pi
+        # itself (the server listens on 127.0.0.1 anyway).
+        local = self.client_address[0] in ("127.0.0.1", "::1")
+        if self.path.split("?")[0] == "/api/volume" and local:
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                v = json.loads(self.rfile.read(min(n, 1000)) or b"{}").get("volume")
+                v = int(v)
+            except (ValueError, TypeError, AttributeError):
+                return self.send_json({"error": "send JSON like {\"volume\": 60}"}, 400)
+            percent = self.volume.set(v)
+            # A beep at the new volume, so you hear it.
+            threading.Thread(target=self.voice.play, args=(bmo_voice.beep_wav(),), daemon=True).start()
+            return self.send_json({"volume": percent})
+        if self.path.split("?")[0] == "/api/shutdown" and local:
+            ok = shutdown_pi()
+            return self.send_json({"ok": ok}, 200 if ok else 501)
+        if self.path.split("?")[0] == "/api/exit-kiosk" and local:
+            # Only a process whose program is Chromium, started with --kiosk.
+            subprocess.Popen(["pkill", "-f", "^[^ ]*chromium[^ ]* .*--kiosk"])
+            self.send_response(204)
+            self.end_headers()
+            return
+        self.send_error(404)
 
     def do_GET(self):
-        path = self.path.split("?")[0]
-        if path in ("/api/state", "/api/voice"):
-            if path == "/api/state":
-                data = self.state.snapshot()
-            else:  # polled a few times a second by the board
-                data = self.voice.snapshot() if self.voice else {"state": "off", "text": "", "at": 0}
-            body = json.dumps(data).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
+        path, _, query = self.path.partition("?")
+        if path == "/api/state":
+            return self.send_json({**self.state.snapshot(), "volume": self.volume.percent})
+        if path == "/api/voice":  # polled a few times a second by the board
+            return self.send_json(self.voice.snapshot())
+        if path == "/api/ask":
+            qs = urllib.parse.parse_qs(query)
+            return self.ask(qs.get("q", [""])[0], quiet="quiet" in qs or qs.get("quiet") == ["1"])
         super().do_GET()
 
     def end_headers(self):
@@ -321,6 +472,69 @@ class Handler(SimpleHTTPRequestHandler):
 
     def log_message(self, *args):  # quiet: the page polls every 20 s
         pass
+
+
+class Volume:
+    """BMO's speaker volume, 0-100, kept in ~/.config/bmo/volume.
+
+    On the WM8960 HAT each 10% is 6 dB: 100% = +6 dB (the chip's maximum),
+    90% = 0 dB (what audio-hat.sh sets at boot), 0% = off."""
+
+    FILE = Path.home() / ".config" / "bmo" / "volume"
+    CARD = "wm8960soundcard"
+    CONTROLS = ("Speaker Playback Volume", "Headphone Playback Volume")
+
+    def __init__(self, config):
+        self.hat = config.get("audioHat") == "wm8960" and shutil.which("amixer")
+        try:
+            self.percent = max(0, min(100, int(self.FILE.read_text().strip())))
+            self.apply()  # a volume chosen before: over audio-hat.sh's default
+        except (OSError, ValueError):
+            self.percent = 90
+
+    @staticmethod
+    def level(percent):
+        """The chip's setting (0-127; 48 and below is off) for [percent]."""
+        return 0 if percent <= 0 else round(67 + 0.6 * percent)
+
+    def apply(self):
+        if not self.hat:
+            return
+        v = self.level(self.percent)
+        for control in self.CONTROLS:
+            subprocess.run(["amixer", "-q", "-c", self.CARD, "cset", f"name={control}", f"{v},{v}"],
+                           capture_output=True, timeout=5)
+
+    def set(self, percent):
+        self.percent = max(0, min(100, int(percent)))
+        self.apply()
+        try:
+            self.FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.FILE.write_text(str(self.percent))
+        except OSError as e:
+            print(f"volume: couldn't save: {e}", flush=True)
+        print(f"volume: {self.percent}%", flush=True)
+        return self.percent
+
+
+def shutdown_pi():
+    """Shuts the Pi down a moment from now (after the reply is sent). Only on a
+    Raspberry Pi: never the laptop the board is being previewed on."""
+    if not Path("/etc/rpi-issue").exists():
+        print("shutdown: not a Raspberry Pi; ignored", flush=True)
+        return False
+
+    def later():
+        time.sleep(1.5)
+        print("shutdown: shutting down (board button)", flush=True)
+        # Allowed without a password by firstrun.sh (/etc/sudoers.d/bmo-shutdown).
+        for cmd in (["sudo", "-n", "/sbin/shutdown", "-h", "now"], ["systemctl", "poweroff"]):
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            if out.returncode == 0:
+                return
+            print(f"shutdown: {' '.join(cmd)} failed: {out.stderr.strip()[-200:]}", flush=True)
+    threading.Thread(target=later, daemon=True).start()
+    return True
 
 
 def main():
@@ -335,10 +549,15 @@ def main():
     every(120, state.fetch_alerts, "alerts")
     every(600, state.fetch_weather, "weather")
     every(60, state.fetch_sports, "sports")
+    every(1800, state.fetch_standings, "standings")
 
     Handler.state = state
-    Handler.voice = bmo_voice.start(
-        CONFIG, ROOT, answer=lambda q: bmo_answers.answer(q, state.snapshot(), CONFIG))
+    Handler.volume = Volume(CONFIG)
+    Handler.brain = bmo_brain.Brain(state.snapshot, CONFIG)
+    # BMO's ears and voice when they're set up (pi/setup-voice.sh); typed
+    # questions (/api/ask) work either way.
+    Handler.voice = bmo_voice.start(CONFIG, ROOT, answer=Handler.brain.answer) or \
+        bmo_voice.Voice(transcribe=None, answer=Handler.brain.answer)
     server = ThreadingHTTPServer((args.host, args.port), partial(Handler, directory=str(WEB)))
     print(f"Transit Display on http://{args.host}:{args.port}")
     server.serve_forever()

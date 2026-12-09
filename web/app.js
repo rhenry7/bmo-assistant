@@ -1,5 +1,6 @@
 // BMO Assistant: BMO's face, then LED dot-matrix pages you swipe between
-// (or that advance by themselves): transit, sports, today. The face is home:
+// (or that advance by themselves): transit, sports, today, settings (volume,
+// shut down). The face is home:
 // the board starts there and slides back to it 10 s after the last touch. Data comes from
 // /api/state (the Pi's service); without it (?demo, or a laptop preview)
 // it shows demo data.
@@ -50,6 +51,7 @@ async function refresh() {
       if (res.ok) {
         state = await res.json();
         lastOk = Date.now();
+        if (typeof state.volume === "number" && Date.now() - volumeChangedAt > 5000) volume = state.volume;
         return;
       }
     } catch (_) {
@@ -282,27 +284,109 @@ function drawToday(m) {
   m.text(wx.rainAt ? (wx.rainAt === "now" ? "RAIN NOW :(" : `RAIN AROUND ${wx.rainAt}`) : "NO RAIN TODAY :)", 4, 78, C.yellow, 2);
 }
 
-// ── BMO's face ────────────────────────────────────────────────────
-// Drawn smooth (not in LED dots) straight onto the canvas, from the
-// 800×480 face.gif: eyes open for 2 s, then a quick blink.
+// ── Settings: volume and shut down ────────────────────────────────
+// Buttons in LED dots (x, y, w, h). Shut down takes two taps: the first arms
+// it for 4 s ("TAP AGAIN"), the second shuts the Pi down.
 
-const FACE = {
-  bg: "#80e6d1",
-  ink: "#211f20",
-  eyes: [250.5, 535.5],
-  eyeY: 122,
-  eyeW: 26,
+const BUTTONS = {
+  quieter: { x: 3, y: 22, w: 30, h: 26 },
+  louder: { x: 137, y: 22, w: 30, h: 26 },
+  shutdown: { x: 3, y: 58, w: 164, h: 30 },
 };
-// [until ms in the 2320 ms loop, eye height]; 0 = closed (a small arc).
-const BLINK = [[2000, 29], [2070, 19], [2140, 10], [2240, 0], [2310, 10], [2320, 19]];
+const ARM_MS = 4000;
+let volume = 90;          // 0-100, from /api/state; changed here at once
+let volumeChangedAt = 0;  // keep ours a moment over a slightly older /api/state
+let shutdownArmedAt = 0;
+let shuttingDown = false;
+let pressed = null;       // { name, until }: a button lit for a moment after a tap
 
-// What BMO's doing (/api/voice): idle, listening, thinking (text = the
-// question), speaking, answered (text = the answer).
+function outline(m, b, color) {
+  m.rect(b.x, b.y, b.w, 1, color);
+  m.rect(b.x, b.y + b.h - 1, b.w, 1, color);
+  m.rect(b.x, b.y, 1, b.h, color);
+  m.rect(b.x + b.w - 1, b.y, 1, b.h, color);
+}
+
+function button(m, name, label, scale, color, fill = null) {
+  const b = BUTTONS[name];
+  const lit = pressed?.name === name && Date.now() < pressed.until;
+  if (fill || lit) m.rect(b.x, b.y, b.w, b.h, fill || C.faint);
+  outline(m, b, color);
+  const w = textWidth(label, scale);
+  m.text(label, b.x + Math.round((b.w - w) / 2), b.y + Math.round((b.h - 7 * scale) / 2), fill ? C.white : color, scale);
+}
+
+function drawSettings(m) {
+  if (shuttingDown) {
+    const lines = [["SHUTTING DOWN", 2, C.pink, 24], ["UNPLUG BMO WHEN THE", 1, C.white, 52], ["GREEN LIGHT STOPS", 1, C.white, 62]];
+    for (const [t, s, c, y] of lines) m.text(t, Math.round((COLS - textWidth(t, s)) / 2), y, c, s);
+    return;
+  }
+  m.text("VOLUME", 4, 3, C.amber, 2);
+  m.textRight(volume === 0 ? "OFF" : `${volume}%`, 167, 3, C.amber, 2);
+  button(m, "quieter", "-", 3, C.white);
+  button(m, "louder", "+", 3, C.white);
+  for (let k = 0; k < 10; k++) {
+    const on = volume >= (k + 1) * 10;
+    m.rect(40 + k * 9, 28, 8, 14, on ? (k >= 9 ? C.red : C.green) : C.faint);
+  }
+  const armed = Date.now() - shutdownArmedAt < ARM_MS;
+  if (armed) button(m, "shutdown", "TAP AGAIN", 2, C.red, C.red);
+  else button(m, "shutdown", "SHUT DOWN", 2, C.red);
+}
+
+/** A tap on the settings page at LED dot (x, y): true if it hit a button. */
+function tapSettings(x, y) {
+  if (shuttingDown) return true;
+  const hit = Object.entries(BUTTONS).find(([, b]) =>
+    x >= b.x - 3 && x < b.x + b.w + 3 && y >= b.y - 3 && y < b.y + b.h + 3)?.[0];
+  if (!hit) return false;
+  pressed = { name: hit, until: Date.now() + 200 };
+  if (hit === "shutdown") {
+    if (Date.now() - shutdownArmedAt < ARM_MS) {
+      shuttingDown = true;
+      fetch("/api/shutdown", { method: "POST" }).catch(() => {});
+    } else {
+      shutdownArmedAt = Date.now();
+    }
+    return true;
+  }
+  const change = hit === "louder" ? 10 : -10;
+  volume = Math.max(0, Math.min(100, Math.round((volume + change) / 10) * 10));
+  volumeChangedAt = Date.now();
+  fetch("/api/volume", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ volume }),
+  }).then((r) => r.json()).then((d) => { if (typeof d.volume === "number") volume = d.volume; }).catch(() => {});
+  return true;
+}
+
+// ── BMO's face ────────────────────────────────────────────────────
+// BMO's smile (web/faces/, 800×480), drawn smooth onto the canvas, blinking
+// for 160 ms every 4 s.
+
+const FACE_BG = "#bdffcb"; // the pictures' background, for the screen's edges
+const picture = (name) => Object.assign(new Image(), { src: `faces/${name}.png` });
+const FACE = picture("face");             // BMO's resting smile
+const FACE_BLINK = picture("face-blink");
+const SLEEPY = picture("sleepy");          // resting face with "restFace": "sleepy"
+const SPEAK = [picture("speak-1"), picture("speak-2"), picture("speak-3")];
+const THINK = [picture("think-1"), picture("think-2"), picture("think-3"), picture("think-4")];
+const MOUTH_MS = 110;  // speaking: a new mouth shape this often
+const THINK_MS = 500;  // thinking: the next frame this often
+const LISTEN = [THINK[2], THINK[3]];  // listening (after "Hey BMO"): think-3 and think-4
+const LISTEN_MS = 500; // listening: the next frame this often
+const BLINK_EVERY_MS = 4000;
+const BLINK_MS = 160;
+
+// What BMO's doing (/api/voice): idle, listening, thinking, speaking,
+// answered. Shown by the face's expression (faceFrame).
 let voice = { state: "idle", text: "" };
 
 async function pollVoice() {
   if (demo) {
-    // ?demo&voice=listening | thinking:who wrote the jungle book | speaking:Rudyard Kipling!
+    // ?demo&voice=listening | thinking:will it rain | speaking:No rain expected today.
     const v = params.get("voice");
     if (v) voice = { state: v.split(":")[0], text: v.split(":").slice(1).join(":") };
     return;
@@ -315,102 +399,45 @@ async function pollVoice() {
   }
 }
 
-const voiceActive = () => ["listening", "thinking", "speaking", "answered", "heard"].includes(voice.state);
+const voiceActive = () => ["listening", "thinking", "speaking", "answered"].includes(voice.state);
 
-/** Words wrapped to [maxW] px, at most [maxLines] lines (the last ends in "…"). */
-function wrapLines(g, text, maxW, maxLines) {
-  const lines = [];
-  let line = "";
-  for (const word of text.split(/\s+/).filter(Boolean)) {
-    const next = line ? line + " " + word : word;
-    if (g.measureText(next).width <= maxW || !line) { line = next; continue; }
-    lines.push(line);
-    line = word;
-  }
-  if (line) lines.push(line);
-  if (lines.length > maxLines) {
-    lines.length = maxLines;
-    let last = lines[maxLines - 1];
-    while (last && g.measureText(last + "…").width > maxW) last = last.slice(0, -1);
-    lines[maxLines - 1] = last.trimEnd() + "…";
-  }
-  return lines;
-}
+let mouth = { frame: 0, at: 0 };
 
-/** Under BMO's smile: "Listening…", the question while it thinks, then the answer. */
-function drawCaption(g) {
-  const dots = ".".repeat(1 + (Math.floor(Date.now() / 400) % 3));
-  const font = (size) => `600 ${size}px "DejaVu Sans", "Helvetica Neue", Arial, sans-serif`;
-  g.textAlign = "center";
-  g.textBaseline = "top";
-  const block = (text, y, size, maxLines) => {
-    g.font = font(size);
-    const lines = wrapLines(g, text, 700, maxLines);
-    lines.forEach((l, i) => g.fillText(l, 400, y + i * size * 1.25));
-    return y + lines.length * size * 1.25;
-  };
-  if (voice.state === "listening") block("Listening" + dots, 330, 34, 1);
-  else if (voice.state === "thinking") {
-    const y = block(`“${voice.text}”`, 320, 26, 2);
-    block("Hmm" + dots, y + 10, 34, 1);
-  } else if (["speaking", "answered", "heard"].includes(voice.state)) {
-    const size = voice.text.length > 140 ? 24 : voice.text.length > 70 ? 28 : 34;
-    block(voice.text, 320, size, 4);
+/** Which picture to show now. No words on the face: just BMO's expression.
+ * listening (after "Hey BMO"): think-3 and think-4 in turn · thinking: eyes
+ * glancing, while BMO works out the question · speaking: the mouth moving,
+ * while sound plays · else: resting (the smile, blinking; or the sleepy face
+ * with "restFace": "sleepy"). */
+function faceFrame(now = Date.now()) {
+  const blinking = now % BLINK_EVERY_MS >= BLINK_EVERY_MS - BLINK_MS;
+  if (voice.state === "speaking") {
+    if (now - mouth.at >= MOUTH_MS) {
+      let next = Math.floor(Math.random() * (SPEAK.length - 1));
+      if (next >= mouth.frame) next += 1; // never the same shape twice running
+      mouth = { frame: next, at: now };
+    }
+    return SPEAK[mouth.frame];
   }
-}
-
-/** 0 (closed) to 1 (wide): a chattering mouth while BMO talks. */
-function mouthOpen() {
-  if (voice.state !== "speaking") return 0;
-  const t = Date.now() / 1000;
-  return Math.max(0, 0.55 + 0.45 * Math.sin(t * 17) * Math.sin(t * 5.3 + 1));
+  if (voice.state === "listening") return LISTEN[Math.floor(now / LISTEN_MS) % LISTEN.length];
+  if (voice.state === "thinking") return THINK[Math.floor(now / THINK_MS) % THINK.length];
+  if (state?.restFace === "sleepy") return SLEEPY;
+  return blinking ? FACE_BLINK : FACE;
 }
 
 /** Paints the face with its left edge at canvas x [left] (for slides). */
-function drawFace(g, left, dim) {
+function drawFace(g, left, dim, img = faceFrame()) {
   const W = COLS * PITCH, H = ROWS * PITCH;
-  const s = H / 480;
   g.save();
   g.beginPath();
   g.rect(left, 0, W, H);
   g.clip();
   g.globalAlpha = 1;
-  g.fillStyle = FACE.bg;
+  g.fillStyle = FACE_BG;
   g.fillRect(left, 0, W, H);
-  g.translate(left + (W - 800 * s) / 2, 0);
-  g.scale(s, s);
-  g.fillStyle = g.strokeStyle = FACE.ink;
-  g.lineCap = "round";
-
-  const t = Date.now() % BLINK.at(-1)[0];
-  const listening = voice.state === "listening";
-  // Wide open while listening; no blinking while BMO is busy.
-  const h = listening ? 36 : voiceActive() ? 29 : BLINK.find(([until]) => t < until)[1];
-  const w = listening ? 32 : FACE.eyeW;
-  for (const x of FACE.eyes) {
-    g.beginPath();
-    if (h === 0) {
-      g.lineWidth = 2.5;
-      g.moveTo(x - 12, FACE.eyeY + 2);
-      g.quadraticCurveTo(x, FACE.eyeY - 5, x + 12, FACE.eyeY + 2);
-      g.stroke();
-    } else {
-      g.ellipse(x, FACE.eyeY, w / 2, h / 2, 0, 0, Math.PI * 2);
-      g.fill();
-    }
+  if (img && img.complete && img.naturalWidth) {
+    const s = H / img.naturalHeight; // fill the height, centred
+    g.drawImage(img, left + (W - img.naturalWidth * s) / 2, 0, img.naturalWidth * s, H);
   }
-  g.beginPath();
-  g.lineWidth = 6;
-  g.moveTo(293, 213);
-  g.quadraticCurveTo(400, 283, 506, 213);
-  const open = mouthOpen();
-  if (open > 0.05) {
-    // Talking: the smile becomes an open mouth, the lower lip dropping.
-    g.quadraticCurveTo(400, 283 + open * 70, 293, 213);
-    g.fill();
-  }
-  g.stroke();
-  drawCaption(g);
   g.restore();
 
   if (dim < 1) {
@@ -424,7 +451,8 @@ function drawFace(g, left, dim) {
 
 // Page 0 is the face (drawn by drawFace, not into the LED matrix).
 const FACE_PAGE = 0;
-const PAGES = [null, drawTransit, drawSports, drawToday];
+const PAGES = [null, drawTransit, drawSports, drawToday, drawSettings];
+const SETTINGS_PAGE = PAGES.indexOf(drawSettings);
 
 // ── Carousel ──────────────────────────────────────────────────────
 
@@ -453,6 +481,8 @@ function go(dir) {
   slide = { from: page, to, dir: Math.sign(dir), start: performance.now() };
 }
 
+let painted = "", paintedAt = 0;  // what's on the screen, and when it was painted
+
 function render(t) {
   if (slide) {
     const p = Math.min(1, (t - slide.start) / SLIDE_MS);
@@ -469,15 +499,22 @@ function render(t) {
       slide = null;
       shownSince = Date.now();
     }
+    painted = "";
+    drawHold(screen.ctx);
   } else {
+    // Only paint when the picture changes (and once a second regardless):
+    // painting every frame keeps a core busy that whisper could use.
     drawPage(frame, page);
-    screen.paint(frame);
-    if (page === FACE_PAGE) drawFace(screen.ctx, 0, screen.dim);
-  }
-  // "Hey BMO": show the face straight away, and stay on it while BMO's busy.
-  if (voiceActive()) {
-    pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS;
-    if (page !== FACE_PAGE || slide) { slide = null; page = FACE_PAGE; shownSince = Date.now(); }
+    const img = page === FACE_PAGE ? faceFrame() : null;
+    const held = holdStart === null ? -1 : Math.floor((Date.now() - holdStart) / 50);
+    const look = [page, screen.dim, held, img ? img.src : frame.cells.join()].join("|");
+    if (look !== painted || t - paintedAt > 1000) {
+      painted = look;
+      paintedAt = t;
+      screen.paint(frame);
+      if (page === FACE_PAGE) drawFace(screen.ctx, 0, screen.dim, img);
+      drawHold(screen.ctx);
+    }
   }
   const pageMs = (state?.pageSeconds || 20) * 1000;
   const auto = state?.autoAdvance === true;
@@ -485,7 +522,9 @@ function render(t) {
   if (auto && idle && Date.now() - shownSince > pageMs) go(1);
   // Not rotating: BMO's face is home; come back to it 10 s after the last
   // touch.
-  if (!auto && idle && page !== FACE_PAGE) go(-page);
+  if (!auto && idle && page !== FACE_PAGE && !shuttingDown) go(-page);
+  // BMO is listening or answering: show the face, wherever the board was.
+  if (voiceActive() && !slide && page !== FACE_PAGE && !shuttingDown) go(-page);
 }
 
 // ~30 fps is plenty for dots, and easier on the Pi.
@@ -499,17 +538,73 @@ function loop(t) {
 }
 
 // Swipe left / right to change page; a tap goes to the next one.
+// Press and hold for 5 s (a bar fills along the bottom) to close the board and
+// get to the Raspberry Pi desktop, e.g. to change Wi-Fi without a keyboard.
+const HOLD_TO_EXIT_MS = 5000;
 let downX = null;
-canvas.addEventListener("pointerdown", (e) => { downX = e.clientX; });
+let downY = null;
+let holdStart = null;
+let holdTimer = null;
+
+function endHold() {
+  clearTimeout(holdTimer);
+  holdTimer = null;
+  holdStart = null;
+}
+
+function exitToDesktop() {
+  holdTimer = null;
+  downX = null; // this press isn't a tap
+  fetch("/api/exit-kiosk", { method: "POST" }).catch(() => {});
+}
+
+/** Where on the board a touch landed, in LED dots (flip and preview scale undone). */
+function toDots(clientX, clientY) {
+  const r = canvas.getBoundingClientRect();
+  let fx = (clientX - r.left) / r.width, fy = (clientY - r.top) / r.height;
+  if (flipped()) { fx = 1 - fx; fy = 1 - fy; }
+  return { x: fx * COLS, y: fy * ROWS };
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  downX = e.clientX;
+  downY = e.clientY;
+  holdStart = Date.now();
+  holdTimer = setTimeout(exitToDesktop, HOLD_TO_EXIT_MS);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (holdStart !== null && downX !== null && Math.abs(e.clientX - downX) > 30) endHold(); // a swipe
+});
+canvas.addEventListener("pointercancel", () => { endHold(); downX = null; });
 canvas.addEventListener("pointerup", (e) => {
+  endHold();
   if (downX === null) return;
-  const dx = e.clientX - downX;
+  const dx = (e.clientX - downX) * (flipped() ? -1 : 1);
+  const at = toDots(downX, downY);
   downX = null;
   pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS;
+  if (shuttingDown) return;
   if (dx < -30) go(1);
   else if (dx > 30) go(-1);
+  else if (page === SETTINGS_PAGE && !slide && tapSettings(at.x, at.y)) return;
   else go(1);
 });
+
+/** While a press is held: a bar filling along the bottom (after 1 s). */
+function drawHold(g) {
+  if (holdStart === null) return;
+  const held = Date.now() - holdStart;
+  if (held < 1000) return;
+  const W = COLS * PITCH, H = ROWS * PITCH;
+  const p = Math.min(1, (held - 1000) / (HOLD_TO_EXIT_MS - 1000));
+  g.save();
+  g.globalAlpha = 0.85;
+  g.fillStyle = "#222";
+  g.fillRect(0, H - 14, W, 14);
+  g.fillStyle = "#3dff7a";
+  g.fillRect(0, H - 14, W * p, 14);
+  g.restore();
+}
 window.addEventListener("keydown", (e) => {
   if (e.key === "ArrowRight") { pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS; go(1); }
   if (e.key === "ArrowLeft") { pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS; go(-1); }
@@ -521,14 +616,20 @@ function nightDim() {
   screen.dim = h >= n.from || h < n.to ? 0.5 : 1;
 }
 
+// Upside down ("flip": true in config.json, or ?flip): for a screen mounted
+// the other way up. The touch panel is upside down too, so swipes reverse.
+const flipped = () => params.has("flip") || state?.flip === true;
+const FLIP = "translate(1020px, 600px) rotate(180deg)";
+
 /** In a desktop browser, scale the board to fit and center it. */
 function fitPreview() {
   const exact = window.innerWidth === 1024 && window.innerHeight === 600;
   document.body.classList.toggle("preview", !exact);
-  if (exact) { canvas.style.transform = ""; return; }
+  const flip = flipped() ? FLIP : "";
+  if (exact) { canvas.style.transform = flip; return; }
   const s = Math.min(window.innerWidth / 1020, window.innerHeight / 600, 1.5) * 0.94;
   canvas.style.left = "0";
-  canvas.style.transform = `translate(${(window.innerWidth - 1020 * s) / 2}px, ${(window.innerHeight - 600 * s) / 2}px) scale(${s})`;
+  canvas.style.transform = `translate(${(window.innerWidth - 1020 * s) / 2}px, ${(window.innerHeight - 600 * s) / 2}px) scale(${s}) ${flip}`;
 }
 
 if (params.has("page")) {
@@ -537,9 +638,8 @@ if (params.has("page")) {
 }
 window.addEventListener("resize", fitPreview);
 fitPreview();
-refresh().then(() => requestAnimationFrame(loop));
-setInterval(refresh, REFRESH_MS);
-setInterval(pollVoice, 300);
-pollVoice();
+refresh().then(() => { fitPreview(); requestAnimationFrame(loop); });
+setInterval(() => refresh().then(fitPreview), REFRESH_MS);
 setInterval(nightDim, 60_000);
+setInterval(pollVoice, 400);
 nightDim();

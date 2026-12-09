@@ -1,0 +1,456 @@
+{
+  "version": 1,
+  "about": "BMO's question matrix. Each intent: example phrasings (for matching and tests), slots to pull out, the data it needs, and spoken answer templates. See docs/brain.md for how it is used. Tokens in examples ({team}, {route}, {bus}, {station}, {dest}, {weekday}) are expanded from config.json at load time, so no personal places are stored here.",
+
+  "slots": {
+    "day": {
+      "today": ["today", "this morning", "this afternoon", "later", "right now", "now"],
+      "tonight": ["tonight", "this evening", "later tonight"],
+      "tomorrow": ["tomorrow", "tmrw", "tomorrow morning", "tomorrow night", "in the morning"],
+      "weekend": ["this weekend", "the weekend", "saturday and sunday"],
+      "week": ["this week", "the week", "next few days", "next couple days", "the next week"],
+      "weekday": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
+      "yesterday": ["yesterday", "last night"]
+    },
+    "part_of_day": {
+      "morning": ["morning", "am", "before work"],
+      "afternoon": ["afternoon", "lunch", "midday"],
+      "evening": ["evening", "after work", "commute home"],
+      "night": ["night", "overnight", "late"]
+    },
+    "clock_time": "regex: \\b(\\d{1,2})(:\\d{2})?\\s*(am|pm|a\\.m\\.|p\\.m\\.)?\\b, or 'noon', 'midnight'",
+    "when_game": {
+      "last": ["last", "last night", "yesterday", "did", "won", "lost", "how'd", "how did", "final"],
+      "live": ["now", "right now", "currently", "winning", "losing", "up", "down", "score"],
+      "next": ["next", "when", "what time", "tonight", "today", "play", "playing", "on"]
+    },
+    "team": "from config.sports: name, short, plus optional config 'aliases' (e.g. 'gunners', 'new york')",
+    "route": "from config.subway[].route and config.buses[].route; a single letter only counts next to 'train', 'line' or 'the'",
+    "direction": {
+      "N": ["uptown", "northbound", "north", "toward {dest_N}", "to {dest_N}"],
+      "S": ["downtown", "southbound", "south", "toward {dest_S}", "to {dest_S}"],
+      "note": "Direction words for each stop come from config dest names plus optional config 'aliases' (e.g. 'queens' for Court Sq)."
+    },
+    "station": "from config.subway[].station and config.buses[].stopName, matched loosely (spoken form: 'Av' -> 'Avenue')"
+  },
+
+  "intents": [
+
+    { "id": "weather.now", "domain": "weather", "status": "ready",
+      "needs": ["weather.temp", "weather.words"],
+      "examples": ["what's the weather", "how's the weather", "what's it like outside", "how cold is it", "how hot is it", "what's the temperature", "is it nice out", "weather", "how many degrees is it", "is it freezing out"],
+      "answers": {
+        "ok": "It's {temp} degrees and {conditions}.",
+        "stale": "As of {age} minutes ago, it was {temp} degrees and {conditions}.",
+        "missing": "I don't have the weather yet. Try again in a minute."
+      },
+      "followups": ["weather.today", "weather.wear", "weather.tomorrow"] },
+
+    { "id": "weather.today", "domain": "weather", "status": "ready",
+      "needs": ["weather.hi", "weather.lo", "weather.rainAt"],
+      "examples": ["what's the forecast", "what's today looking like", "what's the high today", "how warm will it get", "forecast for today", "what's the weather today", "will it warm up today", "how cold will it get today", "what's the low today"],
+      "answers": {
+        "ok": "Today's high is {hi} and the low is {lo}. {rain_line}",
+        "rain_line_rain": "Rain is likely around {rain_time}.",
+        "rain_line_dry": "No rain expected."
+      },
+      "followups": ["weather.rain", "weather.tomorrow"] },
+
+    { "id": "weather.rain", "domain": "weather", "status": "ready (today); needs-data for other days",
+      "slots": { "day": { "default": "today" }, "part_of_day": { "optional": true } },
+      "needs": ["weather.hourly.precipitation_probability"],
+      "examples": ["will it rain", "is it going to rain", "do I need an umbrella", "should I bring an umbrella", "is it raining", "any rain today", "is it gonna rain later", "will it rain this afternoon", "chance of rain", "will I get wet", "will it rain tomorrow", "do I need an umbrella tomorrow", "will it rain on {weekday}", "will it rain tonight", "any rain this week"],
+      "answers": {
+        "raining_now": "It's raining right now, so bring an umbrella.",
+        "rain_later": "Rain is likely around {rain_time}, about {chance} percent, so bring an umbrella.",
+        "dry": "No rain expected {day_phrase}.",
+        "maybe": "There's a small chance of rain around {rain_time}, about {chance} percent. An umbrella wouldn't hurt."
+      },
+      "rules": ["rain = chance >= 50%; maybe = 30-49%", "only scan hours for the day asked about", "takes a day slot: rain questions about tomorrow, a weekday, tonight or the week land here, not on weather.tomorrow/day/week"],
+      "followups": ["weather.tomorrow", "weather.wear"] },
+
+    { "id": "weather.tonight", "domain": "weather", "status": "ready",
+      "needs": ["weather.hourly (18:00-06:00)"],
+      "examples": ["how cold will it get tonight", "weather tonight", "what's it like tonight", "is it cold tonight", "temperature tonight", "will it freeze tonight", "what's the overnight low"],
+      "answers": {
+        "ok": "Tonight it'll drop to about {lo}, {conditions}. {rain_line}"
+      } },
+
+    { "id": "weather.tomorrow", "domain": "weather", "status": "needs-data: forecast_days >= 2 and daily weather_code, precipitation_probability_max",
+      "slots": { "part_of_day": { "optional": true } },
+      "needs": ["weather.days[1]"],
+      "examples": ["what's the weather tomorrow", "how cold is it tomorrow", "forecast for tomorrow", "what's tomorrow looking like", "is it gonna be warm tomorrow", "what's the high tomorrow", "tomorrow morning weather", "how's tomorrow looking", "tomorrow's forecast", "what's it like tomorrow"],
+      "answers": {
+        "ok": "Tomorrow will be {conditions}, with a high of {hi} and a low of {lo}. {rain_line}",
+        "rain_line_rain": "Rain is likely, about {chance} percent.",
+        "rain_line_dry": "No rain expected.",
+        "part_of_day": "Tomorrow {part_of_day} it'll be about {temp} degrees and {conditions}."
+      },
+      "followups": ["weather.wear", "weather.day"] },
+
+    { "id": "weather.day", "domain": "weather", "status": "needs-data: forecast_days 7",
+      "slots": { "day": { "required": true, "values": ["weekday", "weekend"] } },
+      "needs": ["weather.days[]"],
+      "examples": ["what's the weather on {weekday}", "what's the weather this weekend", "is it nice this weekend", "how warm is it gonna be on {weekday}", "weekend forecast", "should I plan something outside on {weekday}", "is {weekday} gonna be cold"],
+      "answers": {
+        "ok": "{day_name} will be {conditions}, high of {hi}. {rain_line}",
+        "weekend": "Saturday: {sat_conditions}, high {sat_hi}. Sunday: {sun_conditions}, high {sun_hi}.",
+        "too_far": "I can only see about a week ahead."
+      } },
+
+    { "id": "weather.week", "domain": "weather", "status": "needs-data: forecast_days 7",
+      "needs": ["weather.days[]"],
+      "examples": ["what's the weather this week", "forecast for the week", "how's the week looking", "which day is nicest this week", "next few days weather", "is it getting colder this week", "weekly forecast"],
+      "answers": {
+        "ok": "This week: highs from {min_hi} to {max_hi}. {rain_days_line}",
+        "rain_days_line_rain": "Rain likely on {rain_days}.",
+        "rain_days_line_dry": "No rain expected all week.",
+        "best_day": "{best_day} looks nicest, {best_conditions} and {best_hi}."
+      },
+      "rules": ["keep it to one or two sentences; never read seven days out loud"] },
+
+    { "id": "weather.wear", "domain": "weather", "status": "ready (today); needs-data for tomorrow",
+      "slots": { "day": { "default": "today" } },
+      "needs": ["weather.temp or feels_like", "weather.rainAt", "weather.wind (optional)"],
+      "examples": ["do I need a jacket", "what should I wear", "do I need a coat", "is it shorts weather", "should I wear a hoodie", "do I need gloves", "is it t-shirt weather", "what should I wear tomorrow", "do I need a hat", "how should I dress"],
+      "answers": {
+        "below_32": "It's freezing, {temp} degrees. Wear a heavy coat, gloves and a hat.",
+        "32_44": "It's cold, {temp} degrees. Wear a warm coat.",
+        "45_59": "It's {temp} degrees, so bring a jacket.",
+        "60_74": "It's {temp} degrees. A light layer is plenty.",
+        "75_up": "It's {temp} degrees. T-shirt weather!",
+        "add_rain": " And bring an umbrella, rain is likely around {rain_time}.",
+        "add_wind": " It's windy, so it feels colder."
+      },
+      "rules": ["use feels_like when available", "use the coldest hour of the user's day (now to 22:00), not just now"] },
+
+    { "id": "weather.snow", "domain": "weather", "status": "ready (today, via weather_code); needs-data for other days",
+      "needs": ["weather.hourly.weather_code or snowfall"],
+      "examples": ["will it snow", "is it snowing", "any snow today", "is it gonna snow this week", "how much snow are we getting", "will it snow tomorrow", "snow forecast"],
+      "answers": {
+        "snowing": "It's snowing right now!",
+        "snow_later": "Snow is likely around {snow_time}.",
+        "none": "No snow expected {day_phrase}."
+      } },
+
+    { "id": "weather.sun", "domain": "weather", "status": "needs-data: daily sunrise, sunset (free in the same Open-Meteo call)",
+      "needs": ["weather.days[0].sunrise", "weather.days[0].sunset"],
+      "examples": ["when does the sun set", "what time is sunset", "when's sunrise", "when does it get dark", "is it dark yet", "how much daylight is left", "what time does the sun come up", "when does it get light"],
+      "answers": {
+        "sunset": "Sunset is at {sunset}.",
+        "sunrise": "Sunrise is at {sunrise}.",
+        "dark_yet": "{yes_no}, sunset {was_is} at {sunset}.",
+        "daylight_left": "About {hours} hours and {minutes} minutes of daylight left."
+      } },
+
+    { "id": "weather.wind", "domain": "weather", "status": "needs-data: current wind_speed_10m, apparent_temperature",
+      "needs": ["weather.wind", "weather.feels_like"],
+      "examples": ["is it windy", "how windy is it", "what does it feel like outside", "what's the feels like temperature", "what's the wind chill", "is it breezy out", "how strong is the wind"],
+      "answers": {
+        "calm": "Not very windy, about {wind} miles an hour.",
+        "windy": "It's windy, about {wind} miles an hour. It feels like {feels_like}.",
+        "feels_like": "It feels like {feels_like} degrees."
+      } },
+
+    { "id": "weather.compare", "domain": "weather", "status": "needs-data: past_days 1 (free in the same Open-Meteo call)",
+      "needs": ["weather.days[-1]", "weather.days[0]", "weather.days[1]"],
+      "examples": ["is it warmer than yesterday", "is tomorrow colder than today", "is it getting warmer", "colder or warmer tomorrow", "is today warmer than yesterday", "will it be warmer tomorrow"],
+      "answers": {
+        "warmer": "{day_a} is warmer, about {diff} degrees more than {day_b}.",
+        "colder": "{day_a} is colder, about {diff} degrees less than {day_b}.",
+        "same": "About the same, around {hi} degrees."
+      } },
+
+    { "id": "sports.last", "domain": "sports", "status": "ready",
+      "slots": { "team": { "default": "most recent game across teams" } },
+      "needs": ["sports[].last"],
+      "examples": ["did the {team} win", "how did the {team} do", "how'd {team} do", "what was the {team} score", "{team} score last night", "did {team} lose", "who won the {team} game", "final score {team}", "{team} result", "how did my team do"],
+      "answers": {
+        "won": "The {team} won {us} to {them} against {opp}.",
+        "lost": "The {team} lost {them} to {us} against {opp}.",
+        "draw": "{team} drew {us} all with {opp}.",
+        "when_suffix": " That was {when_phrase}.",
+        "no_recent": "The {team} haven't played in a while. Their next game is {next_phrase}."
+      },
+      "rules": ["say the winner's score first", "add when_suffix if the game was more than a day ago", "soccer: 'drew', 'nil' for 0"],
+      "followups": ["sports.next", "sports.record", "sports.last_other_team"] },
+
+    { "id": "sports.live", "domain": "sports", "status": "ready",
+      "needs": ["sports[].live"],
+      "examples": ["what's the score", "are the {team} winning", "what's the {team} score", "who's winning", "{team} game score", "is {team} up", "how's the game going", "what quarter is it", "how much time is left in the game"],
+      "answers": {
+        "leading": "The {team} lead {us} to {them}, {period}.",
+        "trailing": "The {team} trail {them} to {us}, {period}.",
+        "tied": "It's tied at {us}, {period}.",
+        "not_live": "The {team} aren't playing right now. {last_or_next_line}"
+      },
+      "rules": ["period: 'third quarter', '2 minutes left in the half', 'halftime', '70th minute'"] },
+
+    { "id": "sports.next", "domain": "sports", "status": "ready",
+      "needs": ["sports[].next"],
+      "examples": ["when do the {team} play next", "when's the next {team} game", "are the {team} playing tonight", "is {team} playing today", "what time is the {team} game", "when's the game", "is there a game tonight", "{team} next game", "do the {team} play this weekend"],
+      "answers": {
+        "today": "Yes! The {team} play {opp} tonight at {time}{where}.",
+        "later": "The {team} play {opp} {day_phrase} at {time}{where}.",
+        "not_today": "Not today. The {team} play {opp} {day_phrase} at {time}.",
+        "none": "I don't see an upcoming {team} game."
+      },
+      "rules": ["where: ' at home' or ' away at {venue_city}'", "day_phrase: 'tomorrow', 'on Saturday', 'on December 12th'"] },
+
+    { "id": "sports.opponent", "domain": "sports", "status": "ready",
+      "needs": ["sports[].next.oppName"],
+      "examples": ["who are the {team} playing", "who's {team} playing tonight", "who do the {team} face next", "who do the {team} play next", "who's the opponent", "what team are the {team} playing", "{team} against who"],
+      "answers": { "ok": "The {team} play {opp} {day_phrase}." } },
+
+    { "id": "sports.schedule", "domain": "sports", "status": "ready (schedule already fetched; store next 3 games)",
+      "needs": ["sports[].upcoming[0..2]"],
+      "examples": ["when do the {team} play this week", "{team} schedule", "how many games this week", "what games are coming up", "when's the next home game", "next {team} home game", "when do the {team} play on the road"],
+      "answers": {
+        "ok": "The {team} play {n} games this week: {list}.",
+        "home": "The next home game is {day_phrase} against {opp}.",
+        "list_item": "{weekday} vs {opp}"
+      },
+      "rules": ["at most three games out loud"] },
+
+    { "id": "sports.form", "domain": "sports", "status": "ready (schedule already fetched; store last 5 results)",
+      "needs": ["sports[].recent[0..4]"],
+      "examples": ["how have the {team} been doing", "how are the {team} doing lately", "are the {team} on a streak", "how many in a row have the {team} won", "are the {team} any good this year", "last five {team} games"],
+      "answers": {
+        "ok": "The {team} have won {w} of their last {n}.",
+        "streak": "The {team} have won {k} in a row!",
+        "skid": "The {team} have lost {k} in a row."
+      } },
+
+    { "id": "sports.record", "domain": "sports", "status": "needs-data: ESPN team endpoint (record.items[0].summary, standingSummary); soccer needs a specific league like eng.1",
+      "needs": ["sports[].record", "sports[].standing"],
+      "examples": ["what's the {team} record", "where are the {team} in the standings", "where's {team} in the table", "are the {team} in first", "what place are the {team} in", "are the {team} making the playoffs", "how many wins do the {team} have", "{team} standings"],
+      "answers": {
+        "basketball": "The {team} are {wins} and {losses}, {standing}.",
+        "soccer": "{team} are {standing}, with {wins} wins, {draws} draws and {losses} losses.",
+        "playoffs": "I can't predict the playoffs, but right now the {team} are {standing}."
+      },
+      "rules": ["check ESPN soccer record order (wins-draws-losses?) before speaking it"] },
+
+    { "id": "sports.any", "domain": "sports", "status": "ready",
+      "needs": ["sports[]"],
+      "examples": ["any games today", "scores", "sports", "how are my teams doing", "what games are on", "is anyone playing tonight", "sports update", "who's playing today"],
+      "answers": {
+        "ok": "{one sentence per team, live first, then today, then last result}",
+        "none_today": "No games today. {team_a} play {day_a}, and {team_b} play {day_b}."
+      } },
+
+    { "id": "sports.other_team", "domain": "sports", "status": "ready (decline or hand off)",
+      "examples": ["did the Lakers win", "what's the Yankees score", "how did Chelsea do", "when do the Giants play", "what's the Nets score"],
+      "answers": {
+        "decline": "I only follow the {team_list}. Want me to look it up?",
+        "handoff": "-> fallback.lookup"
+      },
+      "rules": ["an unknown team name plus a sports word lands here, not on sports.last"] },
+
+    { "id": "sports.watch", "domain": "sports", "status": "needs-data: ESPN competitions[].broadcasts (in the schedule data already fetched)",
+      "examples": ["what channel is the {team} game on", "where can I watch the {team}", "is the game on TV", "what network is the game on", "how do I watch the {team} game"],
+      "answers": {
+        "ok": "The {team} game is on {network}.",
+        "unknown": "I don't know what channel it's on."
+      } },
+
+    { "id": "transit.next", "domain": "transit", "status": "ready",
+      "slots": { "route": { "default": "first subway route in config" }, "station": { "default": "nearest (lowest walkMin)" } },
+      "needs": ["arrivals[]"],
+      "examples": ["when's the next train", "next {route} train", "when's the {route} coming", "trains", "how long for the {route}", "when's the next {route}", "train times", "when does the train come", "is the {route} coming soon", "how far is the next train"],
+      "answers": {
+        "ok": "The next {route} to {dest} is in {n} minutes, then {n2}.",
+        "both_directions": "{route} to {dest_N} in {nN} minutes, and to {dest_S} in {nS}.",
+        "arriving": "A {route} to {dest} is arriving now. The next one is in {n2}.",
+        "none": "I don't see any {route} trains coming right now. Service might be suspended."
+      },
+      "rules": ["no direction given -> say both directions, nearest station", "0-1 minutes -> 'arriving now'"],
+      "followups": ["transit.leave", "transit.direction", "transit.status"] },
+
+    { "id": "transit.direction", "domain": "transit", "status": "ready",
+      "slots": { "direction": { "required": true } },
+      "needs": ["arrivals[] filtered by direction"],
+      "examples": ["next {route} to {dest}", "when's the {route} toward {dest}", "next uptown {route}", "next downtown {route}", "next {route} going north", "when's the train to {dest}", "{route} heading to {dest}", "southbound {route}"],
+      "answers": {
+        "ok": "The next {dest}-bound {route} is in {n} minutes from {station}, then {n2}.",
+        "two_stations": "From {station_a} in {na} minutes, or from {station_b} in {nb}.",
+        "none": "No {dest}-bound {route} trains showing right now."
+      } },
+
+    { "id": "transit.station", "domain": "transit", "status": "ready",
+      "slots": { "station": { "required": true } },
+      "examples": ["next train at {station}", "when's the train at {station}", "{station} trains", "what's coming to {station}", "trains from {station}", "how long at {station}"],
+      "answers": { "ok": "At {station}: {route} to {dest_N} in {nN} minutes, to {dest_S} in {nS}." } },
+
+    { "id": "transit.bus", "domain": "transit", "status": "ready",
+      "slots": { "bus": { "default": "first bus in config" }, "direction": { "optional": true } },
+      "needs": ["arrivals[] where route is a bus"],
+      "examples": ["when's the bus", "next {bus}", "when's the {bus} coming", "how far is the bus", "next bus to {dest}", "is the bus close", "bus times", "when's the next bus downtown", "how many stops away is the bus"],
+      "answers": {
+        "ok": "The {bus_spoken} to {dest} is {n} minutes away at {stop}.",
+        "stops_away": "The {bus_spoken} to {dest} is {stops} stops away, about {n} minutes.",
+        "none": "No {bus_spoken} buses showing right now."
+      },
+      "rules": ["bus_spoken: 'B38' -> 'B 38'"] },
+
+    { "id": "transit.leave", "domain": "transit", "status": "needs-data: walkMin per station/stop in config (optional bufferMin)",
+      "slots": { "route": { "default": "first subway route" }, "direction": { "optional": true } },
+      "needs": ["arrivals[]", "config walkMin", "config bufferMin"],
+      "examples": ["when should I leave", "when do I need to leave", "can I make the next train", "do I have time to catch the {route}", "should I leave now", "how long until I have to go", "can I make the next {route} to {dest}", "will I make the bus", "should I run", "when do I leave for the train"],
+      "answers": {
+        "leave_in": "Leave in {wait} minutes to catch the {route} to {dest}.",
+        "leave_now": "Leave now to catch the {route} to {dest} in {n} minutes!",
+        "run": "If you run, you might make the one in {n} minutes. Otherwise the next is in {n2}.",
+        "missed": "You'll miss the one in {n} minutes. Leave in {wait} for the next one."
+      },
+      "rules": ["catchable = first arrival with n >= walkMin + bufferMin", "wait = n - walkMin - bufferMin", "run = n is between walkMin*0.7 and walkMin"] },
+
+    { "id": "transit.compare", "domain": "transit", "status": "needs-data: walkMin",
+      "examples": ["should I take the train or the bus", "which is faster the train or the bus", "train or bus", "what's the quickest way out", "which comes first, train or bus"],
+      "answers": {
+        "ok": "The {winner} comes first. You can catch the {winner_route} in {n} minutes; the {loser} is {m}.",
+        "same": "About the same: {route} in {n} minutes, {bus_spoken} in {m}."
+      },
+      "rules": ["compare catchable departures after walk time, not raw arrivals"] },
+
+    { "id": "transit.status", "domain": "transit", "status": "ready (active alerts only)",
+      "needs": ["alerts[]"],
+      "examples": ["is the {route} running", "any delays", "is the train messed up", "is there service", "any problems with the {route}", "is the {route} delayed", "train status", "is the {route} running normally", "any alerts"],
+      "answers": {
+        "alert": "Heads up: {alert_text}",
+        "ok": "The {route} looks normal right now.",
+        "no_trains": "No {route} trains showing and no alerts, so something might be off. Check the MTA app."
+      },
+      "rules": ["shorten alert text to one sentence; drop bracketed route symbols"] },
+
+    { "id": "transit.weekend", "domain": "transit", "status": "needs-data: keep planned-work alerts for the next 3 days instead of dropping them",
+      "examples": ["is the {route} running this weekend", "any service changes this weekend", "planned work on the {route}", "will the train be running tomorrow", "weekend service"],
+      "answers": {
+        "ok": "This weekend: {alert_text}",
+        "none": "I don't see any planned changes for the {route}."
+      } },
+
+    { "id": "time.now", "domain": "time", "status": "ready",
+      "examples": ["what time is it", "what's the time", "time", "do you know what time it is", "got the time"],
+      "answers": { "ok": "It's {clock}." } },
+
+    { "id": "time.date", "domain": "time", "status": "ready",
+      "slots": { "day": { "default": "today" } },
+      "examples": ["what's the date", "what day is it", "what's today's date", "what's the date tomorrow", "what day is tomorrow", "what's the date on {weekday}", "what day was yesterday", "what month is it"],
+      "answers": {
+        "today": "Today is {weekday}, {month} {ordinal}.",
+        "other": "{day_phrase_cap} is {weekday}, {month} {ordinal}."
+      },
+      "rules": ["resolve 'tomorrow'/'yesterday'/weekday to a real date before answering (this was the old bug: it always said today)"] },
+
+    { "id": "time.until", "domain": "time", "status": "ready",
+      "examples": ["how many days until {weekday}", "how long until the weekend", "how many days until Christmas", "how many days until New Year's", "how long until Friday"],
+      "answers": { "ok": "{n} days until {target}.", "today": "{target} is today!" },
+      "rules": ["fixed holidays only (Christmas, New Year's, Halloween, July 4th); others -> fallback.lookup"] },
+
+    { "id": "briefing.morning", "domain": "briefing", "status": "ready",
+      "examples": ["good morning", "good morning BMO", "morning", "what do I need to know", "give me the rundown", "what's going on today", "brief me", "anything I should know today"],
+      "answers": {
+        "ok": "Good morning! {weather.today}. {transit.next short}. {sports today line, if any}"
+      },
+      "rules": ["max three sentences", "skip sports if no game today or last night"] },
+
+    { "id": "briefing.leaving", "domain": "briefing", "status": "needs-data: walkMin",
+      "examples": ["I'm heading out", "I'm leaving", "about to head out", "anything before I go", "heading out the door", "I'm going out"],
+      "answers": {
+        "ok": "{transit.leave}. {weather.wear short}"
+      } },
+
+    { "id": "chat.greeting", "domain": "chat", "status": "ready",
+      "examples": ["hi", "hello", "hey BMO", "what's up", "yo", "hey there", "hi BMO"],
+      "answers": { "ok": ["Hi! What do you want to know?", "Hello! BMO is ready.", "Hey! Ask me about the weather, trains or the game."] } },
+
+    { "id": "chat.thanks", "domain": "chat", "status": "ready",
+      "examples": ["thanks", "thank you", "thanks BMO", "cool thanks", "appreciate it", "nice", "perfect"],
+      "answers": { "ok": ["You're welcome!", "Anytime!", "BMO is happy to help!"] } },
+
+    { "id": "chat.identity", "domain": "chat", "status": "ready",
+      "examples": ["who are you", "what are you", "what's your name", "are you a robot", "how are you", "how's it going", "are you alive"],
+      "answers": {
+        "who": "I'm BMO! I keep track of the weather, the trains and your teams.",
+        "how": ["I'm great, thanks for asking!", "BMO is doing wonderful!"]
+      } },
+
+    { "id": "chat.help", "domain": "chat", "status": "ready",
+      "examples": ["what can you do", "help", "what can I ask you", "what do you know", "how do I use you", "what are your skills"],
+      "answers": { "ok": "You can ask me about the weather, when the next train or bus is, when to leave, and how {team_list} are doing. Ask me anything else and I'll try to look it up." } },
+
+    { "id": "control.repeat", "domain": "control", "status": "ready",
+      "examples": ["say that again", "what", "repeat that", "huh", "what did you say", "come again", "sorry what"],
+      "answers": { "ok": "{last_answer}", "none": "I haven't said anything yet!" } },
+
+    { "id": "control.cancel", "domain": "control", "status": "ready",
+      "examples": ["never mind", "cancel", "stop", "forget it", "nothing", "that's all", "shush"],
+      "answers": { "ok": ["Okay!", "No problem."] },
+      "rules": ["stop speaking immediately; clear follow-up context"] },
+
+    { "id": "control.more", "domain": "control", "status": "ready",
+      "examples": ["and after that", "what about the one after", "anything else", "tell me more", "what else", "then what"],
+      "answers": { "ok": "{next item for the last intent: next arrival, next game, next day}" },
+      "rules": ["only valid within the follow-up window; otherwise ask 'More about what?'"] },
+
+    { "id": "fallback.lookup", "domain": "fallback", "status": "ready with Wikipedia; better with cloud AI",
+      "examples": ["who was the first president", "when was the Brooklyn Bridge built", "what's the capital of Australia", "how tall is the Empire State Building", "who invented the telephone", "how far is the moon", "what's a platypus", "tell me about the Roman Empire"],
+      "answers": {
+        "thinking": ["Let me look that up!", "Hmm, one second."],
+        "wiki": "{first sentence of the Wikipedia summary}",
+        "cloud": "{one or two spoken sentences from the cloud model}",
+        "offline": "I can't reach the internet right now.",
+        "unknown": "I don't know that one!"
+      },
+      "rules": ["never answer facts from a local small model's memory", "max two sentences out loud"] }
+  ],
+
+  "followup_examples": [
+    { "turns": ["what's the weather", "what about tomorrow"], "expect": ["weather.now", "weather.tomorrow"] },
+    { "turns": ["did the Knicks win", "when do they play next"], "expect": ["sports.last {team:Knicks}", "sports.next {team:Knicks}"] },
+    { "turns": ["did the Knicks win", "and Arsenal"], "expect": ["sports.last {team:Knicks}", "sports.last {team:Arsenal}"] },
+    { "turns": ["next G train", "the other way"], "expect": ["transit.next", "transit.direction {direction: opposite}"] },
+    { "turns": ["when's the bus", "and the train"], "expect": ["transit.bus", "transit.next"] },
+    { "turns": ["will it rain tomorrow", "what about Saturday"], "expect": ["weather.rain {day:tomorrow}", "weather.rain {day:saturday}"] },
+    { "turns": ["next G to Court Square", "can I make it"], "expect": ["transit.direction {direction:N}", "transit.leave {direction:N}"] },
+    { "turns": ["what's the Knicks score", "what quarter"], "expect": ["sports.live", "sports.live"] },
+    { "turns": ["when's the next train", "and after that"], "expect": ["transit.next", "control.more"] }
+  ],
+
+  "multi_intent_examples": [
+    { "q": "will it rain and when's the next train", "expect": ["weather.rain", "transit.next"] },
+    { "q": "what's the weather and did the Knicks win", "expect": ["weather.now", "sports.last"] },
+    { "q": "do I need a jacket and when should I leave", "expect": ["weather.wear", "transit.leave"] },
+    { "q": "what time is it and when's the bus", "expect": ["time.now", "transit.bus"] }
+  ],
+
+  "held_out_tests": [
+    { "q": "is it chilly out", "expect": "weather.now" },
+    { "q": "gonna be hot today?", "expect": "weather.today" },
+    { "q": "should I grab an umbrella before I go", "expect": "weather.rain" },
+    { "q": "what's tomorrow's weather like", "expect": "weather.tomorrow" },
+    { "q": "what day is tomorrow", "expect": "time.date", "slots": { "day": "tomorrow" } },
+    { "q": "any snow coming", "expect": "weather.snow" },
+    { "q": "coat or no coat", "expect": "weather.wear" },
+    { "q": "when does it get dark tonight", "expect": "weather.sun" },
+    { "q": "what's it gonna be like Saturday", "expect": "weather.day", "slots": { "day": "saturday" } },
+    { "q": "Knicks?", "expect": "sports.last|sports.live|sports.next", "note": "pick by game state: live > today > last" },
+    { "q": "did we win last night", "expect": "sports.last" },
+    { "q": "who's up in the Knicks game", "expect": "sports.live" },
+    { "q": "do the Knicks have a game tonight", "expect": "sports.next" },
+    { "q": "how's Arsenal doing in the league", "expect": "sports.record" },
+    { "q": "did the Mets win", "expect": "sports.other_team" },
+    { "q": "we good on trains?", "expect": "transit.next" },
+    { "q": "G to Church Av", "expect": "transit.direction", "slots": { "direction": "S" } },
+    { "q": "how far's the bus", "expect": "transit.bus" },
+    { "q": "do I have time", "expect": "transit.leave" },
+    { "q": "is the G screwed up today", "expect": "transit.status" },
+    { "q": "what's the G doing this weekend", "expect": "transit.weekend" },
+    { "q": "how many days till Friday", "expect": "time.until" },
+    { "q": "morning BMO", "expect": "briefing.morning" },
+    { "q": "who painted the Mona Lisa", "expect": "fallback.lookup" },
+    { "q": "what can you do", "expect": "chat.help" },
+    { "q": "huh?", "expect": "control.repeat" }
+  ]
+}

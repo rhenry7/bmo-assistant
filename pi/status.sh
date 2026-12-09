@@ -40,12 +40,14 @@ for name, err in (d.get("errors") or {}).items():
   echo "  input devices (touch shows here when it's detected):"
   grep -E '^N: Name=' /proc/bus/input/devices 2>/dev/null | sed 's/^N: Name=/    /'
   echo
-  echo "--- Voice (Hey BMO) ---"
-  echo "  setup: $(systemctl is-active bmo-voice-setup.service 2>&1); installed: $([ -f /opt/bmo-voice/.done ] && echo yes || echo no)"
+  echo "--- BMO (voice and answers) ---"
+  echo "  voice setup: $(systemctl is-active bmo-voice-setup.service 2>&1); installed: $([ -f /opt/bmo-voice/.done-v6 ] && echo yes || echo no)"
   echo "  microphones:"; arecord -l 2>/dev/null | grep '^card' | sed 's/^/    /'
   echo "  speakers:"; aplay -l 2>/dev/null | grep '^card' | sed 's/^/    /'
+  echo "  audio HAT log:"; tail -n 22 /boot/transit-display/audio-log.txt 2>/dev/null | grep -v '^  [a-z]*id=' | sed 's/^/    /'
   echo "  voice now: $(curl -sf --max-time 5 http://127.0.0.1:8080/api/voice || echo '(no answer)')"
-  echo "  voice log:"; journalctl -u transit-display.service -b --no-pager 2>/dev/null | grep 'voice:' | tail -n 15 | sed 's/^/    /'
+  echo "  test question: $(curl -sf --max-time 30 'http://127.0.0.1:8080/api/ask?quiet=1&q=what%27s%20the%20weather' || echo '(no answer)')"
+  echo "  BMO log (all of it: bmo-log.txt on the card):"; journalctl -u transit-display.service -b --no-pager 2>/dev/null | grep -E 'voice:|brain:' | tail -n 20 | sed 's/^/    /'
   echo
   echo "--- Heat & power ---"
   echo "  temperature: $(vcgencmd measure_temp 2>/dev/null | cut -d= -f2)"
