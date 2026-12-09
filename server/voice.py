@@ -48,10 +48,17 @@ NOISE_PERCENTILE = 0.05
 START_FRAMES = 3           # 90 ms of speech starts a burst
 PRE_ROLL_FRAMES = 10       # keep 300 ms from before it started
 END_SILENCE_MS = 600       # this much quiet ends it (a longer pause is fine: see on_burst)
+END_RATIO = 0.25           # ...or this long under a quarter of the talker's own loud frames
+END_SOFT_MS = 900          # (the 90th percentile of the burst's last END_REF_FRAMES): a TV
+END_REF_FRAMES = 100       # under the talker no longer holds the burst open for seconds
+                           # (2026-12-09 sims, TV 10-20 dB under the question: the end was
+                           # heard 1.5-3.4 s after it, median; now 0.9 s. Mid-question
+                           # pauses split no more often than before.)
 MAX_BURST_MS = 10_000
 CUT_OVERLAP_FRAMES = 67    # 2 s: a burst cut at MAX_BURST_MS starts the next one
                            # this far back, so "Hey BMO" on the cut isn't split
 MIN_SPEECH_MS = 200        # bursts with less actual speech (a click, a cough) are dropped
+CARRY_MAX_S = 20           # "Hey BMO" on a slice that was cut: hear up to this much more before answering
 
 ASK_TIMEOUT_S = 10         # after a bare "Hey BMO", wait this long for the question to start
 WAKE_LISTEN_S = 10         # waiting for "Hey BMO": a burst's first 10 s are understood (all of
@@ -155,11 +162,14 @@ def find_wake(text):
     return False, ""
 
 
+MERGE_GAP = b"\0" * (RATE // 4 * 2)   # a quarter second of quiet between merged bursts
+
+
 def merge_bursts(bursts, asking=False):
     """One clip from bursts that piled up: the newest first, up to CATCH_UP_S
     (when nobody has asked yet, only each one's start: "Hey BMO" would be there),
     in the order they were said, a quarter second of quiet between them."""
-    gap = b"\0" * (RATE // 4 * 2)
+    gap = MERGE_GAP
     kept, total = [], 0
     for pcm in reversed(bursts):
         if not asking:
@@ -169,6 +179,17 @@ def merge_bursts(bursts, asking=False):
         kept.insert(0, pcm)
         total += len(pcm) + len(gap)
     return gap.join(kept)
+
+
+def cut_short(question):
+    """Does whisper's text stop mid-question ("what's the–", "what's the...",
+    nothing at all)? A finished one ends in . ? or ! (whisper's punctuation),
+    or has more talk after it."""
+    parts = [p for p in re.split(r"(?<=[.?!])\s+", (question or "").strip()) if p]
+    if len(parts) != 1:
+        return not parts
+    last = parts[0].rstrip("?!\"' ")
+    return bool(re.search(r"(\.\.\.|…|–|—|-)$", last)) or not re.search(r"[.?!][\"']?$", parts[0])
 
 
 def clean_transcript(text):
@@ -196,6 +217,9 @@ class SpeechDetector:
         self.loud_run = 0
         self.quiet_ms = 0
         self.loud_frames = 0
+        self.cut = False       # the last burst returned was cut at MAX_BURST_MS (the talk goes on)
+        self.levels = []       # the burst's last END_REF_FRAMES levels
+        self.soft_ms = 0       # how long it's been under END_RATIO of them
 
     def threshold(self):
         return max(MIN_RMS, (self.noise or 0) * NOISE_RATIO)
@@ -211,30 +235,42 @@ class SpeechDetector:
 
         if self.burst is None:
             self.pre.append(frame)
+            self.levels.append(level)
             if len(self.pre) > PRE_ROLL_FRAMES:
                 self.pre.pop(0)
+                self.levels.pop(0)
             self.loud_run = self.loud_run + 1 if loud else 0
             if self.loud_run >= START_FRAMES:
                 self.burst = list(self.pre)
                 self.pre = []
-                self.quiet_ms = 0
+                self.quiet_ms = self.soft_ms = 0
                 self.loud_frames = self.loud_run
             return None
 
         self.burst.append(frame)
+        self.levels.append(level)
+        if len(self.levels) > END_REF_FRAMES:
+            self.levels.pop(0)
         self.quiet_ms = 0 if loud else self.quiet_ms + FRAME_MS
         self.loud_frames += loud
-        length_ms = len(self.burst) * FRAME_MS
-        if self.quiet_ms >= END_SILENCE_MS or length_ms >= MAX_BURST_MS:
+        # Quiet next to this talker: under END_RATIO of their own recent loud
+        # frames. A TV well below them then can't hold the burst open.
+        ref = sorted(self.levels)[int(len(self.levels) * 0.9)]
+        self.soft_ms = 0 if level > max(self.threshold(), ref * END_RATIO) else self.soft_ms + FRAME_MS
+        ended = self.quiet_ms >= END_SILENCE_MS or self.soft_ms >= END_SOFT_MS
+        if ended or len(self.burst) * FRAME_MS >= MAX_BURST_MS:
             audio = b"".join(self.burst)
             speech_ms = self.loud_frames * FRAME_MS
-            if self.quiet_ms >= END_SILENCE_MS:
+            self.cut = not ended
+            if ended:
                 self.burst = None
                 self.loud_run = 0
+                self.levels = []
             else:
                 # No pause yet (talk, or a TV): carry on in a new burst that
                 # starts 2 s back.
                 self.burst = self.burst[-CUT_OVERLAP_FRAMES:]
+                self.levels = self.levels[-CUT_OVERLAP_FRAMES:]
                 self.loud_frames = 0
             if speech_ms >= MIN_SPEECH_MS:
                 return audio
@@ -334,12 +370,16 @@ def prepare_questions(config):
 class Whisper:
     """Runs whisper-cli on a burst of speech and returns the text."""
 
-    def __init__(self, binary, model, threads=4, prompt=WHISPER_PROMPT, audio_ctx="auto"):
+    TIMED_CALLS = (2, 200)  # these runs log where whisper's time goes (the 1st has a cold cache)
+
+    def __init__(self, binary, model, threads=4, prompt=WHISPER_PROMPT, audio_ctx="auto", log=None):
         self.binary = binary
         self.model = model
         self.threads = threads
         self.prompt = prompt
         self.audio_ctx = audio_ctx
+        self.log = log
+        self.calls = 0
 
     def context(self, pcm):
         """Whisper always works through a 30-second window (1500 steps, 50 a
@@ -353,12 +393,15 @@ class Whisper:
 
     def __call__(self, pcm):
         ctx = self.context(pcm)
+        self.calls += 1
+        timed = bool(self.log) and self.calls in self.TIMED_CALLS
         with tempfile.NamedTemporaryFile(suffix=".wav") as f:
             f.write(to_wav(pcm))
             f.flush()
+            started = time.time()
             out = subprocess.run(
                 [self.binary, "-m", self.model, "-f", f.name, "-l", "en", "-t", str(self.threads),
-                 "-nt", "-np", "--prompt", self.prompt, *(["-ac", str(ctx)] if ctx else []),
+                 "-nt", *([] if timed else ["-np"]), "--prompt", self.prompt, *(["-ac", str(ctx)] if ctx else []),
                  # Greedy decoding, no retries: whisper-cli otherwise searches
                  # 5 ways at once and retries "unsure" clips at higher
                  # temperatures, several times the work for a short question.
@@ -367,7 +410,21 @@ class Whisper:
             )
         if out.returncode != 0:
             raise RuntimeError(f"whisper-cli exited {out.returncode}: {out.stderr.strip()[-200:]}")
+        if timed:
+            self.log(whisper_timings(out.stderr, time.time() - started))
         return clean_transcript(out.stdout)
+
+
+def whisper_timings(stderr, wall_s):
+    """One log line from whisper-cli's own timings: how much of each run is
+    loading the model (a whisper-server kept running would skip it) and how
+    much is the work itself."""
+    parts = dict(re.findall(r"whisper_print_timings:\s+(\w+) time =\s+([\d.]+) ms", stderr or ""))
+    if not parts:
+        return f"voice: whisper run took {wall_s:.2f} s (no timings printed)"
+    shown = ", ".join(f"{k} {float(parts[k]) / 1000:.2f}" for k in ("load", "encode", "decode", "batchd", "total")
+                      if k in parts)
+    return f"voice: whisper run took {wall_s:.2f} s ({shown} s); the rest is starting the program"
 
 
 def find_usb_device(kind):
@@ -405,6 +462,7 @@ class Voice:
         self.heard_at = None        # when the burst being answered ended
         self.more_speech = lambda: False  # run_live: has the mic more speech waiting?
         self.ack = None             # a sound while an answer's sound is made (chirp_wav)
+        self.carry = None           # a cut slice with "Hey BMO" in it, waiting for the rest
 
     def set(self, state, text="", question=""):
         with self.lock:
@@ -467,10 +525,17 @@ class Voice:
                     self.clip("thinking")
                     wait = THINKING_EVERY_S
 
-    def on_burst(self, pcm, merged=False):
+    def on_burst(self, pcm, merged=False, cut=False):
         """One burst of speech (or several, [merged]): wake up, or take the
-        question if awake. Returns True when BMO made a sound (so the mic's
+        question if awake. [cut]: the (last) burst was cut at MAX_BURST_MS and
+        the talk goes on. Returns True when BMO made a sound (so the mic's
         backlog is dropped)."""
+        carried = self.carry is not None
+        if carried:
+            # The slice before this one was cut with "Hey BMO" in it: this one
+            # starts CUT_OVERLAP_FRAMES back, so join them where it was cut.
+            pcm = self.carry + pcm[CUT_OVERLAP_FRAMES * FRAME * 2:]
+            self.carry = None
         asking = self.waiting_since is not None
         if self.heard_at is None or not merged:
             self.heard_at = time.time()
@@ -492,8 +557,20 @@ class Voice:
                 self.set("idle")
             return False
         self.log(f"voice: heard {text!r}")
+        woke, rest = (True, text) if asking else (find_wake if merged else split_wake)(text)
+        if cut and woke and cut_short(rest) and len(pcm) < CARRY_MAX_S * RATE * 2:
+            # "... Hey BMO, what's the–" | cut | "next G train?": answering now
+            # would answer half a question (2026-12-09 sims over a loud TV:
+            # about 1 in 8 questions straddled a cut). Hear the rest first; no
+            # beep, the talk goes on. A question that ends, or has more talk
+            # after it, is answered now.
+            self.log("voice: the question goes on past a cut; hearing the rest")
+            self.carry = pcm
+            self.waiting_since = self.waiting_since or time.time()
+            self.set("listening")
+            return False
         if asking:
-            woke, rest = split_wake(text)
+            woke, rest = (find_wake if carried else split_wake)(text)
             question = rest if woke else text
             if not question:
                 # Only noise (often BMO's own beep): keep waiting.
@@ -525,6 +602,7 @@ class Voice:
         that may be the question, or while BMO's working on what it heard)."""
         if self.waiting_since and not talking and not self.busy and time.time() - self.waiting_since > ASK_TIMEOUT_S:
             self.waiting_since = None
+            self.carry = None
             self.set("idle")
 
     def run_live(self, stream):
@@ -544,14 +622,18 @@ class Voice:
                         lock.wait()
                     if live["stop"]:
                         return
-                    bursts, ended = [b for b, _ in pending], pending[-1][1]
+                    bursts, ended, cut = [b for b, _, _ in pending], pending[-1][1], pending[-1][2]
                     pending.clear()
                     self.busy = True
                 try:
                     if len(bursts) > 1:
                         self.log(f"voice: catching up on {len(bursts)} bursts at once")
                     self.heard_at = ended
-                    made_sound = self.on_burst(merge_bursts(bursts, self.waiting_since is not None), merged=True)
+                    # After a cut slice with "Hey BMO" (self.carry) the next
+                    # burst goes on from it: keep it, whatever piled up after.
+                    pcm = (MERGE_GAP.join(bursts) if self.carry is not None
+                           else merge_bursts(bursts, self.waiting_since is not None))
+                    made_sound = self.on_burst(pcm, merged=True, cut=cut)
                 except Exception as e:  # never stop listening
                     self.log(f"voice: {e}")
                     made_sound = False
@@ -583,7 +665,7 @@ class Voice:
                     detector = live["detector"]
                     burst = detector.feed(frame)
                     if burst:
-                        pending.append((burst, time.time() - END_SILENCE_MS / 1000))
+                        pending.append((burst, time.time() - END_SILENCE_MS / 1000, detector.cut))
                         lock.notify_all()
                 loudest = max(loudest, detector.level)
                 if time.time() - since >= MIC_LOG_S:
@@ -613,7 +695,7 @@ class Voice:
                 self.log(f"voice: mic level over {MIC_LOG_S // 60} min: loudest {loudest:.0f}, "
                          f"background {detector.noise or 0:.0f}, speech needs {detector.threshold():.0f}")
                 loudest, since = 0.0, time.time()
-            if burst and self.on_burst(burst) and hasattr(stream, "drain"):
+            if burst and self.on_burst(burst, cut=detector.cut) and hasattr(stream, "drain"):
                 # Don't listen to what the mic caught while BMO was beeping
                 # or talking (its own voice).
                 stream.drain()
@@ -720,7 +802,7 @@ def start(config, root, answer=None, preview=None):
     speaker = find_usb_device("speaker") if speaker == "auto" else speaker
     log = file_log(root / "bmo-log.txt")
     voice = Voice(Whisper(binary, model, cfg.get("threads", 4), whisper_prompt(config),
-                          cfg.get("audioCtx", "auto")),
+                          cfg.get("audioCtx", "auto"), log=log),
                   play=aplay(speaker) if cfg.get("beep", True) else None,
                   log=log, answer=answer, speak=make_speaker(cfg, home, speaker, log),
                   sounds=Sounds(cfg.get("sounds") or root / "sounds") if cfg.get("clips", True) else None)

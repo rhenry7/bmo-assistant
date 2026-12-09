@@ -129,6 +129,50 @@ class Detector(unittest.TestCase):
         self.assertEqual(first[-overlap:], second[:overlap])
 
 
+    def feed_all(self, audio):
+        d = voice.SpeechDetector()
+        F = voice.FRAME * 2
+        out = []
+        for i in range(0, len(audio) - F + 1, F):
+            b = d.feed(audio[i:i + F])
+            if b:
+                out.append((i // 2, b, d.cut))   # (sample where it was returned, burst, cut?)
+        return out
+
+    def test_tv_under_the_talker_does_not_hold_the_burst_open(self):
+        # 2026-12-09 sims: a TV 10-20 dB under the question kept its burst
+        # open for seconds (to the 10 s cut). Now it ends about 0.9 s after.
+        tv = talk(20_000, level=700)
+        question = tone(2000, level=6000)
+        start = RATE * 4 * 2
+        audio = mix(tv, question, start)
+        bursts = self.feed_all(audio)
+        q_end = (start + len(question)) // 2
+        ending = [(at, cut) for at, b, cut in bursts if at >= q_end]
+        at, cut = ending[0]
+        self.assertFalse(cut)
+        self.assertLess((at - q_end) / RATE, voice.END_SOFT_MS / 1000 + 0.15)
+
+    def test_softer_words_after_a_loud_greeting_stay_in_one_burst(self):
+        # "HEY BMO" then the question more quietly (a third as loud), short pauses.
+        audio = noise(500) + tone(700, 6000) + noise(300) + talk(2000, 2000) + noise(400) + talk(800, 2000) + noise(1500)
+        self.assertEqual(len(self.feed_all(audio)), 1)
+
+    def test_cut_flag(self):
+        bursts = self.feed_all(noise(500) + talk(13_000) + noise(1500))
+        self.assertEqual([cut for _, _, cut in bursts], [True, False])
+
+
+def mix(a, b, at):
+    """[b] added into [a] from byte offset [at] (16-bit samples)."""
+    x, y = array.array("h", a), array.array("h", b)
+    for i, v in enumerate(y):
+        j = at // 2 + i
+        if j < len(x):
+            x[j] = max(-32768, min(32767, x[j] + v))
+    return x.tobytes()
+
+
 class Flow(unittest.TestCase):
     def test_wake_and_question_in_one_breath(self):
         v, _, beeps = run(noise(500) + tone(1500) + noise(1000), ["Hey BMO, who wrote The Jungle Book?"])
@@ -199,6 +243,42 @@ class Flow(unittest.TestCase):
         v = voice.Voice(lambda pcm: "Hey BMO hi", log=lambda m: None)
         v.run_stream(Stream(noise(500) + tone(800) + noise(1500)), realtime=False)
         self.assertEqual(Stream.drained, 1)
+
+    def test_question_cut_mid_way_is_heard_whole(self):
+        # Talk with no pause (a TV) is cut every 10 s. "Hey BMO, what's the–"
+        # right before a cut: BMO waits for the next slice and hears both
+        # together, instead of answering half a question.
+        audio = noise(500) + talk(14_000) + noise(1500)
+        v, bursts, beeps = run(audio, ["Hey BMO, what's the–", "Hey BMO, what's the next G train?"])
+        self.assertEqual(v.snapshot()["question"], "what's the next G train?")
+        self.assertEqual(beeps, [])
+        self.assertEqual(len(bursts), 2)
+        overlap = voice.CUT_OVERLAP_FRAMES * voice.FRAME * 2
+        self.assertGreater(bursts[1], bursts[0])          # the cut slice and the rest, joined
+        self.assertLess(bursts[1], 14.3 * RATE * 2 + overlap)
+
+    def test_whole_question_before_a_cut_is_answered_at_once(self):
+        audio = noise(500) + talk(14_000) + noise(1500)
+        v, bursts, _ = run(audio, ["Hey BMO, what's the weather? And on the news tonight", "more news"])
+        self.assertEqual(v.snapshot()["question"], "what's the weather? And on the news tonight")
+        self.assertEqual(bursts[0], 10 * RATE * 2)   # answered from the first 10 s slice
+
+    def test_cut_short(self):
+        for text in ["what's the–", "what's the...", "what's the–?", "", "what's the next"]:
+            self.assertTrue(voice.cut_short(text), text)
+        for text in ["what's the weather?", "who wrote it.", "what's the next G train? I need...",
+                     "what time is it? So wrong with that question."]:
+            self.assertFalse(voice.cut_short(text), text)
+
+    def test_whisper_timings_line(self):
+        err = ("whisper_print_timings:     load time =    51.02 ms\n"
+               "whisper_print_timings:   encode time =    28.34 ms /     1 runs\n"
+               "whisper_print_timings:    total time =   101.05 ms\n")
+        line = voice.whisper_timings(err, 0.14)
+        self.assertIn("load 0.05", line)
+        self.assertIn("encode 0.03", line)
+        self.assertIn("took 0.14 s", line)
+        self.assertIn("no timings", voice.whisper_timings("", 1.0))
 
     def test_answer_fades_back_to_idle(self):
         v = voice.Voice(lambda pcm: "", log=lambda m: None)
