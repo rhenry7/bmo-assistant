@@ -56,7 +56,10 @@ LOG=/boot/transit-display/audio-log.txt
       python3 -c "
 import array, sys
 a = array.array('h', open('/tmp/bmo-mic.raw', 'rb').read()); n = int(sys.argv[2])
-print('  ' + sys.argv[1] + ': ' + ', '.join('ch%d loudest %d' % (c + 1, max(map(abs, a[c::n])) if a else 0) for c in range(n)))
+def avg(c):
+    x = a[c::n]
+    return int((sum(v * v for v in x) / len(x)) ** 0.5) if x else 0
+print('  ' + sys.argv[1] + ': ' + ', '.join('ch%d loudest %d average %d' % (c + 1, max(map(abs, a[c::n])) if a else 0, avg(c)) for c in range(n)))
 " "$1" "$3"
     else
       echo "  $1: FAILED $(head -c 200 /tmp/bmo-mic.err | tr '\n' ' ')"
@@ -65,6 +68,9 @@ print('  ' + sys.argv[1] + ': ' + ', '.join('ch%d loudest %d' % (c + 1, max(map(
   loudest() { python3 -c "import array; a = array.array('h', open('/tmp/bmo-mic.raw', 'rb').read()); print(max(map(abs, a)) if a else 0)" 2>/dev/null || echo 0; }
   echo "Mic test:"
   rec "as BMO hears it (16 kHz mono)" "plughw:CARD=$CARD,DEV=0" 1 16000
+  # BMO averages the two mics: if one is blocked (or dead), its "average"
+  # here is far below the other's, and BMO hears everything at half strength.
+  rec "each mic (ch1 left, ch2 right)" "plughw:CARD=$CARD,DEV=0" 2 16000
   if [ "$(loudest)" -lt 5 ]; then
     # Silent: try other ways, to find out where the sound stops.
     echo "  Silent. Trying other settings (each is undone after):"

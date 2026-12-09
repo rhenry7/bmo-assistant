@@ -210,6 +210,35 @@ def rms(frame_bytes):
     return math.sqrt(sum(x * x for x in a) / len(a))
 
 
+BAND_BLOCK = 48   # 3 ms: taking out each block's average halves 100 Hz, quarters 50 Hz hum (-3 dB at ~150 Hz)
+
+
+def voice_band_rms(frame_bytes):
+    """Loudness without the low rumble (TV bass, traffic, hum): roughly the
+    part of the sound where speech is. Measured, not yet used to decide what
+    counts as speech (2026-12-09: logged to see if it would hear BMO farther)."""
+    a = array.array("h", frame_bytes)
+    if not a:
+        return 0.0
+    total = 0.0
+    for i in range(0, len(a), BAND_BLOCK):
+        block = a[i:i + BAND_BLOCK]
+        m = sum(block) / len(block)
+        total += sum((x - m) ** 2 for x in block)
+    return math.sqrt(total / len(a))
+
+
+def speech_level(pcm, every=3):
+    """(loudness, voice-band loudness) of a burst's loud part: the 90th
+    percentile over its frames (every [every]th one, to save the Pi's time)."""
+    step = FRAME * 2
+    frames = [pcm[i:i + step] for i in range(0, len(pcm) - step + 1, step * every)]
+    if not frames:
+        return 0.0, 0.0
+    pick = lambda xs: sorted(xs)[int(len(xs) * 0.9)]  # noqa: E731
+    return pick([rms(f) for f in frames]), pick([voice_band_rms(f) for f in frames])
+
+
 class SpeechDetector:
     """Feed it 30 ms frames; it returns each finished burst of speech (bytes)."""
 
@@ -477,6 +506,7 @@ class Voice:
         self.more_speech = lambda: False  # run_live: has the mic more speech waiting?
         self.ack = None             # a sound while an answer's sound is made (chirp_wav)
         self.carry = None           # a cut slice with "Hey BMO" in it, waiting for the rest
+        self.mic = lambda: (0, 0)   # the mic's (background, speech needs) now, for the log
 
     def set(self, state, text="", question=""):
         with self.lock:
@@ -571,7 +601,12 @@ class Voice:
                 self.waiting_since = None
                 self.set("idle")
             return False
-        self.log(f"voice: heard {text!r}")
+        # How loud it was next to what counts as speech: says whether BMO
+        # misses far-away talk by not noticing it, or by mishearing it.
+        level, band = speech_level(pcm)
+        noise, needs = self.mic()
+        self.log(f"voice: heard {text!r} (level {level:.0f}, voice band {band:.0f}; "
+                 f"background {noise:.0f}, speech needs {needs:.0f})")
         woke, rest = (True, text) if asking else (find_wake if merged else split_wake)(text)
         if cut and woke and not carried and cut_short(rest):   # held back once at most
             # "... Hey BMO, what's the–" | cut | "next G train?": answering now
@@ -628,6 +663,7 @@ class Voice:
         lock = threading.Condition()
         pending = []              # (bursts not understood yet)
         live = {"detector": SpeechDetector(), "reset": False, "stop": False}
+        self.mic = lambda: (live["detector"].noise or 0, live["detector"].threshold())
         self.more_speech = lambda: bool(pending) or live["detector"].in_speech
 
         def understand():
@@ -699,6 +735,7 @@ class Voice:
         """Reads raw 16 kHz mono audio from [stream] until it ends (one burst
         at a time; run_live is the mic's real-time version)."""
         detector = SpeechDetector()
+        self.mic = lambda: (detector.noise or 0, detector.threshold())
         loudest, since = 0.0, time.time()
         while True:
             frame = stream.read(FRAME * 2)

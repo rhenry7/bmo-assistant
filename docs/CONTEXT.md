@@ -223,6 +223,10 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
     - `systemctl show user.slice -p CPUWeight` shows 50.
     - The first deploy reopens the board.
     - Booting without Wi-Fi still shows the face.
+  - **Range ("I have to be close"), round 1: measure first.**
+    - Every "heard" line now gives the burst's level and voice-band level (`speech_level`, `voice_band_rms`: −3 dB at ~150 Hz, cuts hum and TV bass) next to the background and what speech needs. Said from 1, 2 and 4 m, this shows whether far "Hey BMO" is missed by not being noticed (no line at all, or a level under "needs") or by being misheard (garbled text).
+    - `audio-hat.sh` also records each mic on its own (ch1/ch2 average), in `audio-log.txt`. BMO averages the two, so a blocked one costs 6 dB.
+    - Next, depending on the numbers: base detection on the voice band, a lower `NOISE_RATIO`, wake spellings for far-off mishearings, or hardware (open the shell over the mics, or a USB conference mic with `"mic": "auto"`). Mic gain isn't the limit: the log shows peaks of 16–29k.
   - **Not done (a privacy/log decision for the user):** log only what comes after "Hey BMO". With a TV, the "heard" lines are 500–1300 an hour, the card log holds only a few hours, and it keeps TV transcripts. Those lines are also what built the wake-word map.
 - **2026-12-09: "Hey BMO" was often missed.** The log showed "background 0, speech needs 250" all day: the room (TV, a meeting) never dropped below `MIN_RMS`, and the detector only learned the background while it was quiet, so it never learned it.
   - So no pause was ever found, and all sound became back-to-back 10 s slices. Only the first 6 s of each was understood (`WAKE_LISTEN_S`), and "Hey," could land in one slice and the rest in the next. Whisper also wrote "Hey, PMO".

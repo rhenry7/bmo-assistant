@@ -288,6 +288,21 @@ class Flow(unittest.TestCase):
         v.tick(talking=False)
         self.assertIsNotNone(v.carry)
 
+    def test_heard_lines_say_how_loud(self):
+        logs = []
+        v = voice.Voice(lambda pcm: "the news at six", log=logs.append)
+        v.mic = lambda: (120, 360)
+        v.on_burst(talk(1000))
+        line = next(m for m in logs if m.startswith("voice: heard"))
+        self.assertRegex(line, r"level \d+, voice band \d+; background 120, speech needs 360")
+
+    def test_voice_band_drops_hum(self):
+        hum = array.array("h", (int(4000 * math.sin(2 * math.pi * 50 * i / RATE)) for i in range(RATE))).tobytes()
+        level, band = voice.speech_level(hum)
+        self.assertLess(band, level / 3)
+        level, band = voice.speech_level(tone(1000))
+        self.assertGreater(band, level * 0.85)
+
     def test_whole_question_before_a_cut_is_answered_at_once(self):
         audio = noise(500) + talk(14_000) + noise(1500)
         v, bursts, _ = run(audio, ["Hey BMO, what's the weather? And on the news tonight", "more news"])
