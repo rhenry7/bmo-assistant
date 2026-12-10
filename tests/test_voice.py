@@ -88,6 +88,16 @@ class WakeWords(unittest.TestCase):
         self.assertEqual(voice.clean_transcript(" [BLANK_AUDIO]\n"), "")
         self.assertEqual(voice.clean_transcript("(wind blowing) Hey BMO [music]"), "Hey BMO")
 
+    def test_noise_loops_are_dropped(self):
+        # 2026-12-10: a door and a thump came out as one word over and over.
+        for junk in ("door " * 60, "(Bop, thop, thop, thop, thop, thop, thop, thop, thop,",
+                     "B-B-B-B-B-B-B-B-B-B-B-B-B-B"):
+            self.assertEqual(voice.clean_transcript(junk), "", junk[:20])
+        for real in ("Oh, it's kind of cool, so for the, you know?",
+                     "what is the next G train the next one please",
+                     "Hey BMO, what's the weather?", "no no no"):
+            self.assertEqual(voice.clean_transcript(real), real)
+
 
 class Detector(unittest.TestCase):
     def test_finds_each_burst(self):

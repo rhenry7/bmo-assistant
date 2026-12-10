@@ -355,5 +355,29 @@ class LookupTime(unittest.TestCase):
         self.assertEqual(timeouts[0], brain.LOOKUP_S - brain.WIKI_SPARE_S)   # Claude first, leaving time for Wikipedia
 
 
+class ClockJump(unittest.TestCase):
+    """The Pi boots on the time it shut down; the network sets the clock right
+    a minute later (2026-12-10: the weather said "As of 1428 minutes ago")."""
+
+    def test_jump_keeps_ages_and_refetches(self):
+        import threading
+        import display_server as ds
+        saved, wakers = dict(ds.FETCHED), list(ds.WAKERS)
+        try:
+            ds.FETCHED.clear()
+            ds.WAKERS.clear()
+            now = time.time() * 1000
+            ds.FETCHED["weather"] = int(now - 60_000)        # fetched a minute ago
+            wake = threading.Event()
+            ds.WAKERS.append(wake)
+            ds.clock_jumped(86_400)                           # clock moves a day on
+            age_min = (now + 86_400_000 - ds.FETCHED["weather"]) / 60000
+            self.assertAlmostEqual(age_min, 1, places=2)
+            self.assertTrue(wake.is_set())
+        finally:
+            ds.FETCHED.clear(); ds.FETCHED.update(saved)
+            ds.WAKERS[:] = wakers
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -382,8 +382,43 @@ def summarize_game(e, team_id):
     }
 
 
+# Each feed's wake-up, so a clock jump can refetch everything at once.
+WAKERS = []
+CLOCK_JUMP_S = 60
+
+
+def clock_jumped(delta_s):
+    """The wall clock moved [delta_s] without time passing. The Pi has no clock
+    battery: it boots on the time it shut down, and the network sets it right a
+    minute or so later. On 2026-12-10 that made the weather fetched at boot
+    look 1428 minutes old ("As of 1428 minutes ago, ...") until its next
+    refresh 10 minutes on. Keep each fetch's true age, and refetch everything
+    now (anything worked out from the old clock is wrong too)."""
+    for name in list(FETCHED):
+        FETCHED[name] = int(FETCHED[name] + delta_s * 1000)
+    for wake in WAKERS:
+        wake.set()
+
+
+def watch_clock(check_s=5):
+    """Watches for the wall clock jumping (against the monotonic clock)."""
+    def loop():
+        offset = time.time() - time.monotonic()
+        while True:
+            time.sleep(check_s)
+            now = time.time() - time.monotonic()
+            if abs(now - offset) > CLOCK_JUMP_S:
+                print(f"clock moved {now - offset:+.0f} s; refetching everything", flush=True)
+                clock_jumped(now - offset)
+            offset = now
+    threading.Thread(target=loop, daemon=True, name="clock").start()
+
+
 def every(seconds, fn, name):
     """Runs [fn] now and then every [seconds], forever; retries failures sooner."""
+    wake = threading.Event()
+    WAKERS.append(wake)
+
     def loop():
         retry = FIRST_RETRY_SECONDS
         while True:
@@ -398,7 +433,8 @@ def every(seconds, fn, name):
                 ERRORS[name] = f"{type(e).__name__}: {e}"[:200]
                 wait = min(seconds, retry)
                 retry = min(retry * 2, RETRY_SECONDS)
-            time.sleep(wait)
+            wake.wait(wait)
+            wake.clear()
     threading.Thread(target=loop, daemon=True, name=name).start()
 
 
@@ -549,6 +585,7 @@ def main():
     args = parser.parse_args()
 
     state = State()
+    watch_clock()
     every(30, state.fetch_subway, "subway")
     every(30, state.fetch_buses, "buses")
     every(120, state.fetch_alerts, "alerts")

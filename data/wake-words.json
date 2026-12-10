@@ -3,7 +3,7 @@
 
   "greetings": ["hey", "hay", "hei", "heya", "hi", "hai", "ok", "okay", "yo", "hello", "oi"],
   "weakGreetings": ["a", "ay", "eh", "he", "e", "high", "i", "im", "k", "say", "so"],
-  "names": ["bmo", "kbmo", "bemo", "beamo", "bimo", "bmoe", "bimoe", "beimo", "bemu", "bmu", "bemio", "bmio"],
+  "names": ["bmo", "kbmo", "abmo", "bmail", "bmal", "bemo", "beamo", "bimo", "bmoe", "bimoe", "beimo", "bemu", "bmu", "bemio", "bmio"],
   "soundalikes": ["pmo", "vmo", "dmo", "demo", "pemo", "vemo", "vimo", "pimo", "emo", "bemol", "beymo", "bymo"],
 
   "rules": {
@@ -11,7 +11,7 @@
     "weakGreetings": "Short sounds whisper writes for a mumbled 'hey' (or 'hi': 'High BMO', 'I, BMO', 'I'm BMO'; 'ok': 'K BMO'). Only with a name (not a soundalike), and only at the start of a sentence: 'A BMO, what's the weather?'. Added 2026-12-09 from whisper's text of 192 spoken test questions: 'high', 'i', 'im', 'k', 'say', 'so' woke 87 more, with no false wakes on the 230 real overheard lines. A one-letter one ('i', 'k', 'a', 'e') needs a space or comma before the name, so 'IBM, oh well' doesn't wake ('KBMO', as whisper writes 'OK BMO', is in names).",
     "names": "Spellings that can only mean BMO. They also wake BMO with no greeting, at the start of a sentence: 'BMO, what's the weather?'.",
     "soundalikes": "Mishearings that could be other words ('demo', 'emo'). Only after a real greeting: 'Hey demo' wakes BMO, 'the demo is at 3' doesn't.",
-    "left out": "'elmo' and 'nemo' (TV shows say 'hey Elmo'), 'b' or 'mo' alone (too short), 'imo' (matches \"Hey, I'm o...\")."
+    "left out": "'elmo' and 'nemo' (TV shows say 'hey Elmo'), 'b' or 'mo' alone (too short), 'imo' (matches \"Hey, I'm o...\"). From the 2026-12-10 test, 'abmo', 'bmail' and 'bmal' ('ABMO, what...', 'Hey B-mail', 'A B male') were added; 'Help BMO', 'Hey, Be Well', 'Hey, B now' and 'Av' were not ('help', 'be well' and 'b now' are everyday words)."
   },
 
   "examples": {
@@ -43,7 +43,10 @@
       "I'm BMO, what's the weather?",
       "KBMO, what's the weather?",
       "Say BMO, what's the weather?",
-      "So, BMO, what's the weather?"
+      "So, BMO, what's the weather?",
+      "ABMO, what's the weather?",
+      "Hey B-mail, what's the weather?",
+      "A B male, what's the weather?"
     ],
     "notWake": [
       "What's the weather?",
@@ -69,7 +72,11 @@
       "I'm more of a cat person.",
       "K, bye.",
       "IBM, oh well.",
-      "IBM. Oh well."
+      "IBM. Oh well.",
+      "Check your email.",
+      "Be well.",
+      "A big mall nearby.",
+      "Abs, more reps."
     ]
   }
 }

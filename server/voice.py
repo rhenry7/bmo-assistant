@@ -198,9 +198,24 @@ def cut_short(question):
 
 
 def clean_transcript(text):
-    """Whisper's text without its bracketed noises ("[BLANK_AUDIO]", "(wind)")."""
+    """Whisper's text without its bracketed noises ("[BLANK_AUDIO]", "(wind)"),
+    and without the loops it writes for a noise ("door door door ...")."""
     text = re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*", " ", text or "")
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    return "" if is_loop(text) else text
+
+
+LOOP_MIN_WORDS = 8
+
+
+def is_loop(text):
+    """Whisper's text for a door or a thump on 2026-12-10: one word over and
+    over ("door door door ...", "(Bop, thop, thop, ...", "B-B-B-B-..."), 4–5
+    s of whisper each. Real speech never repeats one word for most of 8+."""
+    words = re.findall(r"[a-z0-9']+", text.lower())
+    if len(words) < LOOP_MIN_WORDS:
+        return False
+    return max(words.count(w) for w in set(words)) > len(words) / 2
 
 
 def rms(frame_bytes):
