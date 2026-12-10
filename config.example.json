@@ -82,6 +82,7 @@
     "to": 6
   },
   "pageSeconds": 20,
+  "homeAfterSeconds": 300,
   "autoAdvance": false,
   "flip": false
 }

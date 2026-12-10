@@ -17,7 +17,7 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
   - 3 today.
 - **Navigation:**
   - Swipe or tap to change pages.
-  - 10 s after the last touch, the board goes back to the face (`autoAdvance` defaults to false).
+  - 5 minutes after the last touch, the board goes back to the face (`homeAfterSeconds`, default 300; was 10 s, too short to read the weather or scores; `autoAdvance` defaults to false).
 
 ## Decisions
 - **Voice assistant removed for now, with a new plan to bring it back.** The "Hey BMO" mic, whisper.cpp, Piper TTS, Ollama/Gemma, Wikipedia lookup, sounds and the L2-ARCTIC training kit were all removed because Gemma 3 1B's answers weren't accurate enough. They're still in git history at commit `6182eef`. The plan to rebuild it is in **Voice plan (v2)** below.

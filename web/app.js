@@ -1,7 +1,7 @@
 // BMO Assistant: BMO's face, then LED dot-matrix pages you swipe between
 // (or that advance by themselves): transit, sports, today, settings (volume,
 // shut down). The face is home:
-// the board starts there and slides back to it 10 s after the last touch. Data comes from
+// the board starts there and slides back to it 5 minutes after the last touch. Data comes from
 // /api/state (the Pi's service); without it (?demo, or a laptop preview)
 // it shows demo data.
 "use strict";
@@ -14,7 +14,11 @@ const PITCH = 6;
 const REFRESH_MS = 20_000;
 const STALE_AFTER_MS = 2 * 60_000;
 const SLIDE_MS = 380;
-const PAUSE_AFTER_TOUCH_MS = 10_000;
+// How long a page stays after the last touch before sliding back to BMO's
+// face (config.json "homeAfterSeconds"; 10 s was too short to read the
+// weather or scores).
+const HOME_AFTER_S = 300;
+const pauseAfterTouchMs = () => (state?.homeAfterSeconds ?? HOME_AFTER_S) * 1000;
 
 const C = {
   amber: "#ffb000",
@@ -532,8 +536,8 @@ function render(t) {
   const auto = state?.autoAdvance === true;
   const idle = !slide && Date.now() > pausedUntil;
   if (auto && idle && Date.now() - shownSince > pageMs) go(1);
-  // Not rotating: BMO's face is home; come back to it 10 s after the last
-  // touch.
+  // Not rotating: BMO's face is home; come back to it 5 minutes after the
+  // last touch.
   if (!auto && idle && page !== FACE_PAGE && !shuttingDown) go(-page);
   // BMO is listening or answering: show the face, wherever the board was.
   if (voiceActive() && !slide && page !== FACE_PAGE && !shuttingDown) go(-page);
@@ -635,7 +639,7 @@ canvas.addEventListener("pointerup", (e) => {
   const dx = (e.clientX - downX) * (flipped() ? -1 : 1);
   const at = toDots(downX, downY);
   downX = null;
-  pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS;
+  pausedUntil = Date.now() + pauseAfterTouchMs();
   if (shuttingDown) return;
   if (dx < -30) go(1);
   else if (dx > 30) go(-1);
@@ -659,8 +663,8 @@ function drawHold(g) {
   g.restore();
 }
 window.addEventListener("keydown", (e) => {
-  if (e.key === "ArrowRight") { pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS; go(1); }
-  if (e.key === "ArrowLeft") { pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS; go(-1); }
+  if (e.key === "ArrowRight") { pausedUntil = Date.now() + pauseAfterTouchMs(); go(1); }
+  if (e.key === "ArrowLeft") { pausedUntil = Date.now() + pauseAfterTouchMs(); go(-1); }
 });
 
 function nightDim() {
@@ -688,7 +692,7 @@ function fitPreview() {
 
 if (params.has("page")) {
   page = Math.max(0, Math.min(PAGES.length - 1, Number(params.get("page")) || 0));
-  pausedUntil = Date.now() + PAUSE_AFTER_TOUCH_MS; // stay a moment before going home
+  pausedUntil = Date.now() + pauseAfterTouchMs(); // stay a moment before going home
 }
 window.addEventListener("resize", fitPreview);
 fitPreview();

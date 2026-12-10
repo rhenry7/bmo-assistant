@@ -323,6 +323,7 @@ class State:
                 "plannedAlerts": self.planned,
                 "sports": self.sports,
                 "pageSeconds": CONFIG.get("pageSeconds", 20),
+                "homeAfterSeconds": CONFIG.get("homeAfterSeconds", 300),
                 # false: stay on BMO's face, back to it 10 s after a swipe.
                 "autoAdvance": CONFIG.get("autoAdvance", False),
                 # true: draw the board upside down (screen mounted the other way up).

@@ -4,7 +4,7 @@ A desk departure board for a Raspberry Pi and a small HDMI screen, drawn as
 an 80s/90s LED dot-matrix sign, with BMO's face in front. Swipe between pages:
 
 0. **BMO**: BMO's smile, blinking every few seconds (`web/faces/`). This is
-   home: the board starts here and slides back to it 10 seconds after the
+   home: the board starts here and slides back to it 5 minutes after the
    last touch.
 1. **Transit**: live NYC subway and bus arrivals (MTA), time, weather, and
    service alerts scrolling along the bottom.
@@ -12,7 +12,7 @@ an 80s/90s LED dot-matrix sign, with BMO's face in front. Swipe between pages:
 3. **Today**: a pixel calendar, the date and the day's weather.
 
 It starts on BMO's face; pages change only when you swipe (or tap), and it
-returns to the face after 10 seconds without a touch, unless `autoAdvance` is
+returns to the face after 5 minutes without a touch (`homeAfterSeconds`), unless `autoAdvance` is
 on (then pages rotate instead).
 
 **Ask BMO**: say "Hey BMO, will it rain tomorrow?" (with a USB mic and
