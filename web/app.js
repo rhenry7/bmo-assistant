@@ -401,16 +401,23 @@ async function pollVoice() {
   try {
     const res = await fetch("/api/voice", { cache: "no-store" });
     if (res.ok) {
-      const was = voice.state;
+      const was = voice.state, wasActive = voiceActive();
       voice = await res.json();
       if (voice.state !== was) wake();
+      if (voiceActive() && !wasActive) voiceWoke = true;
     }
   } catch (_) {
     // Server restarting: keep the last state.
   }
 }
 
-const voiceActive = () => ["listening", "thinking", "speaking", "answered"].includes(voice.state);
+// Listening, working out or saying an answer ("answered", the 8 s after,
+// is BMO at rest again: it shows the resting face).
+const voiceActive = () => ["listening", "thinking", "speaking"].includes(voice.state);
+// BMO just woke: show its face, once. A swipe after that is the person's
+// choice (2026-12-10: the board kept pulling back to the face while BMO
+// spoke and for 8 s after, so a page swiped to after a question wouldn't stay).
+let voiceWoke = false;
 
 let mouth = { frame: 0, at: 0 };
 
@@ -539,8 +546,11 @@ function render(t) {
   // Not rotating: BMO's face is home; come back to it 5 minutes after the
   // last touch.
   if (!auto && idle && page !== FACE_PAGE && !shuttingDown) go(-page);
-  // BMO is listening or answering: show the face, wherever the board was.
-  if (voiceActive() && !slide && page !== FACE_PAGE && !shuttingDown) go(-page);
+  // BMO just woke: show the face, wherever the board was (once per wake).
+  if (voiceWoke && !slide && !shuttingDown) {
+    voiceWoke = false;
+    if (page !== FACE_PAGE) go(-page);
+  }
 }
 
 // ~30 fps is plenty for dots, and easier on the Pi. While BMO's face just
