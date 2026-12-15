@@ -378,7 +378,33 @@
 
     { "id": "chat.help", "domain": "chat", "status": "ready",
       "examples": ["what can you do", "help", "what can I ask you", "what do you know", "how do I use you", "what are your skills"],
-      "answers": { "ok": "You can ask me about the weather, when the next train or bus is, when to leave, and how {team_list} are doing. Ask me anything else and I'll try to look it up." } },
+      "answers": { "ok": "You can ask me about the weather, when the next train or bus is, when to leave, and how {team_list} are doing. I can also set timers. Ask me anything else and I'll try to look it up." } },
+
+    { "id": "timer.set", "domain": "timer", "status": "ready",
+      "examples": ["set a timer for 10 minutes", "timer for 5 minutes", "start a 3 minute timer", "set a timer for 30 seconds", "count down from 1 minute", "set the timer for an hour and a half", "remind me in 20 minutes", "set a timer"],
+      "answers": {
+        "ok": ["Okay! {name} timer, starting now.", "Timer set for {length}!"],
+        "ask": "For how long?",
+        "full": "You already have {n} timers going. Cancel one first?"
+      },
+      "rules": ["the length comes from timers.parse_duration, never guessed", "no length: ask 'For how long?' and listen for the answer without 'Hey BMO'", "the board slides to the timer page"] },
+
+    { "id": "timer.left", "domain": "timer", "status": "ready",
+      "examples": ["how much time is left on the timer", "how long left on the timer", "check the timer", "is the timer done"],
+      "answers": {
+        "one": "{left} left.",
+        "many": "{list}.",
+        "none": "You don't have a timer going."
+      } },
+
+    { "id": "timer.cancel", "domain": "timer", "status": "ready",
+      "examples": ["cancel the timer", "stop the timer", "turn off the timer", "delete my timers"],
+      "answers": {
+        "ok": "Timer cancelled.",
+        "many": "All {n} timers cancelled.",
+        "stopped": "Okay!",
+        "none": "There's no timer going."
+      } },
 
     { "id": "control.repeat", "domain": "control", "status": "ready",
       "examples": ["say that again", "what", "repeat that", "huh", "what did you say", "come again", "sorry what"],
@@ -451,6 +477,10 @@
     { "q": "morning BMO", "expect": "briefing.morning" },
     { "q": "who painted the Mona Lisa", "expect": "fallback.lookup" },
     { "q": "what can you do", "expect": "chat.help" },
-    { "q": "huh?", "expect": "control.repeat" }
+    { "q": "huh?", "expect": "control.repeat" },
+    { "q": "set a timer for ten minutes", "expect": "timer.set" },
+    { "q": "said a timer for 2 minutes", "expect": "timer.set" },
+    { "q": "how long's left on my timer", "expect": "timer.left" },
+    { "q": "cancel my timer", "expect": "timer.cancel" }
   ]
 }

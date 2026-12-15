@@ -27,6 +27,8 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import timers as bmo_timers
+
 ROOT = Path(__file__).resolve().parent.parent
 INTENTS_PATH = ROOT / "data" / "intents.json"
 
@@ -450,6 +452,37 @@ def phrase_intent(q):
     return None
 
 
+# "Set a timer": whisper also writes "said a timer", "set a time for",
+# "time her", "tymer". "Timer" alone or a set-word with "time" and a length.
+TIMER_W = r"\b(timers?|timer's|time ?her|time ?or|tymers?|timmers?|tiemers?|count ?down)\b"
+TIMER_SET_W = (r"\b(set|sat|said|sets|setting|start|started|starting|make|put|create|begin|give me|"
+               r"run|need|want)\b")
+TIMER_STOP_W = (r"\b(cancel|cancell?ed|stop|end|kill|delete|remove|clear|turn off|switch off|shut off|"
+                r"reset|dismiss|silence|get rid of|forget|turn it off|shut up)\b")
+
+
+def timer_intent(q, running, ringing):
+    """timer.set / timer.left / timer.cancel for [q], or None. [running]:
+    timers are counting down; [ringing]: one is done and ringing."""
+    named = re.search(TIMER_W, q)
+    length = bmo_timers.parse_duration(q)
+    if re.search(TIMER_STOP_W, q) and (named or (ringing and len(q.split()) <= 4) or
+                                        (running and has(q, r"\b(it|that)\b") and len(q.split()) <= 4)):
+        return "timer.cancel"
+    if named:
+        if has(q, r"\bhow (much|long)\b", r"\b(left|remaining|to go|done|up|status|check|ringing|going)\b") \
+                and not (length and re.search(TIMER_SET_W, q)):
+            return "timer.left"
+        return "timer.set"
+    if length and (has(q, r"\bremind me in\b", r"^(in )?\S+ \S+ from now$") or
+                   (re.search(TIMER_SET_W, q) and re.search(r"\btime\b", q))):
+        return "timer.set"
+    if running and has(q, r"^how (much )?(time|long)('s| is)? (left|remaining)\b", r"^how much longer\b",
+                       r"^(how much )?time left$", r"^how long left$"):
+        return "timer.left"
+    return None
+
+
 def time_intent(q, s):
     if has(q, r"\bhow (many days|long) (until|till|to)\b", r"\bdays (until|till)\b"):
         target = s["day"] in ("weekday", "weekend") or any(h in q for h in HOLIDAYS)
@@ -469,7 +502,7 @@ def time_intent(q, s):
 class Brain:
     """One BMO brain: remembers the last question for follow-ups."""
 
-    def __init__(self, snapshot, config, intents_path=INTENTS_PATH, fallback=None, log=print):
+    def __init__(self, snapshot, config, intents_path=INTENTS_PATH, fallback=None, log=print, timers=None):
         self.snapshot = snapshot        # () → /api/state dict
         self.config = config
         self.matrix = json.loads(Path(intents_path).read_text())
@@ -479,6 +512,9 @@ class Brain:
         self.fallback = fallback or Lookup(config, log=log)
         self.log = log
         self.lock = threading.Lock()
+        self.timers = timers or bmo_timers.Timers()
+        self.expecting = False          # the last answer asked something back ("For how long?")
+        self.ctx_asked = False          # set by an answer that asks back
         self.ctx = None                 # the last turn (for follow-ups)
         self.last_answer = ""
         self._debug = {}
@@ -535,6 +571,9 @@ class Brain:
         s = slots_of(q, self.places, now)
         if not q:
             return "chat.greeting", s
+        t = timer_intent(q, bool(self.timers.running()), bool(self.timers.ringing()))
+        if t:
+            return t, s
         p = phrase_intent(q)
         if p:
             return p, s
@@ -659,6 +698,7 @@ class Brain:
             answers, intents = [], []
             for part in parts:
                 intent, s = self.understand(part, now, snap)
+                self.ctx_asked = False
                 try:
                     text = self.respond(intent, s, part, now, snap)
                 except Exception as e:  # one bad answer shouldn't break BMO
@@ -667,8 +707,12 @@ class Brain:
                 answers.append(text)
                 intents.append(intent)
                 if not intent.startswith("control.") and intent != "chat.thanks":
-                    self.ctx = {"intent": intent, "slots": s, "at": time.time(), "q": part, "more": 0}
+                    self.ctx = {"intent": intent, "slots": s, "at": time.time(), "q": part, "more": 0,
+                                "asked": self.ctx_asked}
             reply = " ".join(a for a in answers if a).strip()
+            # BMO asked something back: the voice listens for the answer
+            # without "Hey BMO".
+            self.expecting = bool(self.ctx and self.ctx.get("asked") and intents and intents[-1] == "timer.set")
             if intents and intents[-1] != "control.repeat":
                 self.last_answer = reply
             self._debug = {"intents": intents, "cleaned": q}
@@ -676,6 +720,10 @@ class Brain:
             return {"answer": reply, "intents": intents}
 
     def understand(self, q, now, snap):
+        # "Set a timer" / "For how long?" / "10 minutes"
+        if self.ctx and self.ctx["intent"] == "timer.set" and self.ctx.get("asked") and \
+                time.time() - self.ctx["at"] <= FOLLOWUP_S and bmo_timers.parse_duration(q):
+            return "timer.set", slots_of(q, self.places, now)
         if not phrase_intent(q):
             f = self.followup(q, now, snap)
             if f:
@@ -1655,7 +1703,46 @@ class Brain:
 
     def a_control_cancel(self, s, q, now, snap):
         self.ctx = None
+        self.timers.stop_ringing()
         return self.say("control.cancel", "ok")
+
+    # ── Timers ──────────────────────────────────────────────────
+
+    def a_timer_set(self, s, q, now, snap):
+        seconds = bmo_timers.parse_duration(q)
+        if not seconds:
+            self.ctx_asked = True
+            return self.say("timer.set", "ask")
+        t = self.timers.set(seconds)
+        if not t:
+            return self.say("timer.set", "full", n=bmo_timers.MAX_TIMERS)
+        name = bmo_timers.label(t["seconds"])
+        return self.say("timer.set", "ok", name=name[0].upper() + name[1:], length=bmo_timers.spoken(t["seconds"]))
+
+    def a_timer_left(self, s, q, now, snap):
+        running = self.timers.running()
+        if not running:
+            if self.timers.ringing():
+                return "It's done!"
+            return self.say("timer.left", "none")
+        if len(running) == 1:
+            left = bmo_timers.left_spoken(self.timers.left(running[0]))
+            return self.say("timer.left", "one", left=left[0].upper() + left[1:])
+        parts = [f"the {t_label} timer has {bmo_timers.left_spoken(self.timers.left(t))} left"
+                 for t, t_label in ((t, bmo_timers.label(t["seconds"])) for t in running)]
+        text = ", ".join(parts[:-1]) + " and " + parts[-1]
+        return self.say("timer.left", "many", list=text[0].upper() + text[1:])
+
+    def a_timer_cancel(self, s, q, now, snap):
+        if self.timers.stop_ringing() and not re.search(TIMER_W, q):
+            return self.say("timer.cancel", "stopped")
+        seconds = bmo_timers.parse_duration(q)
+        n = self.timers.cancel(seconds) if seconds else 0
+        if not n:
+            n = self.timers.cancel()
+        if not n:
+            return self.say("timer.cancel", "none")
+        return self.say("timer.cancel", "ok") if n == 1 else self.say("timer.cancel", "many", n=n)
 
     def a_control_more(self, s, q, now, snap):
         ctx = self.ctx

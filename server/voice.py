@@ -342,6 +342,14 @@ def to_wav(pcm):
     return buf.getvalue()
 
 
+def alarm_wav(freq=1046, beeps=3, ms=110, gap_ms=90, volume=0.45):
+    """A done timer's sound: three quick high beeps."""
+    n, gap, fade = RATE * ms // 1000, RATE * gap_ms // 1000, RATE // 200
+    one = [int(32767 * volume * math.sin(2 * math.pi * freq * i / RATE) * min(1, i / fade, (n - i) / fade))
+           for i in range(n)] + [0] * gap
+    return to_wav(array.array("h", one * beeps).tobytes())
+
+
 def beep_wav(freq=880, ms=140, volume=0.3):
     n = RATE * ms // 1000
     fade = RATE // 100
@@ -521,6 +529,8 @@ class Voice:
         self.more_speech = lambda: False  # run_live: has the mic more speech waiting?
         self.ack = None             # a sound while an answer's sound is made (chirp_wav)
         self.carry = None           # a cut slice with "Hey BMO" in it, waiting for the rest
+        self.talk = threading.Lock()  # one sound at a time: an answer, or a timer's alarm
+        self.expects_reply = lambda: False  # the brain asked something back ("For how long?")
         self.mic = lambda: (0, 0)   # the mic's (background, speech needs) now, for the log
 
     def set(self, state, text="", question=""):
@@ -552,15 +562,48 @@ class Voice:
                 self.log(f"voice: speaking {time.time() - asked:.1f} s after the question{stopped}")
                 self.set("speaking", reply, question)
             try:
-                if getattr(self.speak, "takes_on_start", False):
-                    self.speak(reply, on_start=sound_starts, **({"ack": self.ack} if self.ack else {}))
-                else:
-                    sound_starts()
-                    self.speak(reply)
+                with self.talk:
+                    if getattr(self.speak, "takes_on_start", False):
+                        self.speak(reply, on_start=sound_starts, **({"ack": self.ack} if self.ack else {}))
+                    else:
+                        sound_starts()
+                        self.speak(reply)
             except Exception as e:  # no sound shouldn't lose the answer
                 self.log(f"voice: speaking failed: {e}")
         self.set("answered", reply, question)
+        if self.expects_reply():
+            # "Set a timer" → "For how long?": the answer comes without "Hey BMO".
+            self.waiting_since = time.time()
+            self.set("listening")
+            self.play(beep_wav())
         return reply
+
+    def ring(self, timers):
+        """A timer is done: "Time's up!", then beeps until it's stopped ("Hey
+        BMO, stop", a touch on the screen) or RING_S runs out. "Hey BMO"
+        silences it at once, so the mic can hear what comes next."""
+        import timers as bmo_timers
+        self.log("voice: a timer is done")
+        quiet = lambda: self.snapshot()["state"] in ("listening", "thinking")  # noqa: E731
+        if self.speak and self.talk.acquire(timeout=20):
+            try:
+                self.speak("Time's up!")
+            except Exception as e:  # the beeps still ring
+                self.log(f"voice: speaking failed: {e}")
+            finally:
+                self.talk.release()
+        until = time.time() + bmo_timers.RING_S
+        while timers.ringing() and time.time() < until:
+            if quiet():
+                timers.stop_ringing()
+                break
+            if self.talk.acquire(timeout=5):
+                try:
+                    self.play(alarm_wav())
+                finally:
+                    self.talk.release()
+            time.sleep(0.7)
+        timers.stop_ringing()
 
     def clip(self, kind):
         """Plays one of BMO's clips of [kind]; False if there are none."""

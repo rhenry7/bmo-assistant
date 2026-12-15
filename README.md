@@ -65,7 +65,7 @@ cp config.example.json config.json   # then edit: your stops, location, teams
 python3 server/display_server.py --port 8098   # preview at http://127.0.0.1:8098
 ```
 
-Add `?demo` to the preview URL for demo data, `?page=1` to open a page.
+Add `?demo` to the preview URL for demo data, `?page=2` to open a page (`?demo&timer=600` shows a 10 minute timer).
 
 Ask BMO without a mic:
 

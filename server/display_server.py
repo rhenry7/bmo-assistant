@@ -8,13 +8,14 @@ ESPN (both free, no key). Feeds are refreshed in the background, so the page
 always gets an instant answer, and the last good data is kept if a feed fails.
 
 Also BMO's brain (brain.py) and ears (voice.py):
-  GET  /api/voice        what BMO is doing (listening, thinking, the answer)
+  GET  /api/voice        what BMO is doing (listening, thinking, the answer), and its timers
   GET  /api/ask?q=...    ask BMO a question in text (also POST {"q": ...});
                          &quiet=1: answer without showing or saying it
 
 The board's settings page (from the Pi itself only):
   POST /api/volume {"volume": 0-100}   speaker volume (kept across restarts)
   POST /api/shutdown                   shuts the Pi down
+  POST /api/timer/stop                 silences a timer that's ringing
 
 Run:  python3 server/display_server.py [--port 8080]
 """
@@ -41,6 +42,7 @@ os.environ.setdefault("PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION", "python")
 from google.transit import gtfs_realtime_pb2  # noqa: E402
 sys.path.insert(0, str(ROOT / "server"))
 import brain as bmo_brain  # noqa: E402
+import timers as bmo_timers  # noqa: E402
 import voice as bmo_voice  # noqa: E402
 WEB = ROOT / "web"
 # On the Pi, settings live on the card's boot partition (editable from a Mac):
@@ -444,6 +446,7 @@ class Handler(SimpleHTTPRequestHandler):
     brain = None
     voice = None
     volume = None
+    timers = None
 
     def send_json(self, data, code=200):
         body = json.dumps(data).encode()
@@ -475,6 +478,12 @@ class Handler(SimpleHTTPRequestHandler):
         # Raspberry Pi desktop shows (e.g. to change Wi-Fi). Only from the Pi
         # itself (the server listens on 127.0.0.1 anyway).
         local = self.client_address[0] in ("127.0.0.1", "::1")
+        if self.path.split("?")[0] == "/api/timer/stop" and local:
+            # A touch on the screen while a timer rings silences it.
+            self.timers.stop_ringing()
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path.split("?")[0] == "/api/volume" and local:
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -502,7 +511,7 @@ class Handler(SimpleHTTPRequestHandler):
         if path == "/api/state":
             return self.send_json({**self.state.snapshot(), "volume": self.volume.percent})
         if path == "/api/voice":  # polled a few times a second by the board
-            return self.send_json(self.voice.snapshot())
+            return self.send_json({**self.voice.snapshot(), "timers": self.timers.snapshot()})
         if path == "/api/ask":
             qs = urllib.parse.parse_qs(query)
             return self.ask(qs.get("q", [""])[0], quiet="quiet" in qs or qs.get("quiet") == ["1"])
@@ -596,11 +605,15 @@ def main():
 
     Handler.state = state
     Handler.volume = Volume(CONFIG)
-    Handler.brain = bmo_brain.Brain(state.snapshot, CONFIG)
+    timers = bmo_timers.Timers().start()
+    Handler.timers = timers
+    Handler.brain = bmo_brain.Brain(state.snapshot, CONFIG, timers=timers)
     # BMO's ears and voice when they're set up (pi/setup-voice.sh); typed
     # questions (/api/ask) work either way.
     Handler.voice = bmo_voice.start(CONFIG, ROOT, answer=Handler.brain.answer, preview=Handler.brain.preview) or \
         bmo_voice.Voice(transcribe=None, answer=Handler.brain.answer)
+    Handler.voice.expects_reply = lambda: Handler.brain.expecting
+    timers.on_ring = Handler.voice.ring
     server = ThreadingHTTPServer((args.host, args.port), partial(Handler, directory=str(WEB)))
     print(f"Transit Display on http://{args.host}:{args.port}")
     server.serve_forever()

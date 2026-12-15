@@ -396,6 +396,14 @@ async function pollVoice() {
     // ?demo&voice=listening | thinking:will it rain | speaking:No rain expected today.
     const v = params.get("voice");
     if (v) voice = { state: v.split(":")[0], text: v.split(":").slice(1).join(":") };
+    // ?demo&timer=600 : a 10 minute timer (timer=0: one that's ringing)
+    if (params.has("timer") && !voice.timers) {
+      const secs = Number(params.get("timer")) || 0;
+      voice.timers = [{ id: 1, seconds: secs || 600, endsAt: Date.now() + secs * 1000,
+        label: `${Math.round((secs || 600) / 60)} minute`, ringing: secs === 0 }];
+      timerIds = new Set([1]);
+      newTimer = true;
+    }
     return;
   }
   try {
@@ -404,7 +412,10 @@ async function pollVoice() {
       const was = voice.state, wasActive = voiceActive();
       voice = await res.json();
       if (voice.state !== was) wake();
-      if (voiceActive() && !wasActive) voiceWoke = true;
+      if (voiceActive() && !wasActive) { voiceWoke = true; wokeFrom = page; }
+      const ids = (voice.timers || []).map((t) => t.id);
+      if (ids.some((id) => !timerIds.has(id))) newTimer = true;   // slide to it once BMO's said so
+      timerIds = new Set(ids);
     }
   } catch (_) {
     // Server restarting: keep the last state.
@@ -418,6 +429,92 @@ const voiceActive = () => ["listening", "thinking", "speaking"].includes(voice.s
 // choice (2026-12-10: the board kept pulling back to the face while BMO
 // spoke and for 8 s after, so a page swiped to after a question wouldn't stay).
 let voiceWoke = false;
+let wokeFrom = null;      // the page BMO woke on (back to the timer page after)
+
+// ── Timers ("Hey BMO, set a timer for 10 minutes"): their own page ──
+let timerIds = new Set();
+let newTimer = false;
+let timersGoneAt = null;
+const timers = () => voice.timers || [];
+const ringing = () => timers().some((t) => t.ringing);
+const TIMER_INK = "#0b0f0c";   // the face's dark lines (its background is FACE_BG)
+const TIMER_FONT = "'DejaVu Sans', 'Helvetica Neue', Arial, sans-serif";
+
+/** 605 s → "10:05"; 3725 s → "1:02:05". */
+function clock(s) {
+  s = Math.max(0, Math.ceil(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const mm = h ? String(m).padStart(2, "0") : String(m);
+  return (h ? h + ":" : "") + mm + ":" + String(sec).padStart(2, "0");
+}
+
+/** What the timer page shows now (its "look": repainted only when it changes). */
+function timerView(now = Date.now()) {
+  const ts = timers();
+  const ring = ts.find((t) => t.ringing);
+  const main = ring || ts[0];
+  if (!main) return null;
+  const left = ring ? 0 : (main.endsAt - now) / 1000;
+  return {
+    main,
+    text: clock(left),
+    label: ring ? "TIME'S UP!" : `${main.label} timer`.toUpperCase(),
+    part: ring ? 0 : Math.max(0, Math.min(1, left / main.seconds)),
+    flash: ring && Math.floor(now / 500) % 2 === 1,
+    others: ts.filter((t) => t !== main && !t.ringing).map((t) => clock((t.endsAt - now) / 1000)),
+    hint: ring ? "tap to stop" : "",
+  };
+}
+
+/** The timer page: BMO's colours, mint with dark numbers (dark with mint
+ * numbers, flashing, while it rings). Drawn like the face, not in LEDs. */
+function drawTimer(g, left, dim, v = timerView()) {
+  const W = COLS * PITCH, H = ROWS * PITCH;
+  const bg = v?.flash ? TIMER_INK : FACE_BG, ink = v?.flash ? FACE_BG : TIMER_INK;
+  g.save();
+  g.beginPath();
+  g.rect(left, 0, W, H);
+  g.clip();
+  g.fillStyle = bg;
+  g.fillRect(left, 0, W, H);
+  if (v) {
+    const cx = left + W / 2;
+    g.fillStyle = ink;
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    g.font = `700 44px ${TIMER_FONT}`;
+    g.fillText(v.label, cx, 96);
+    const big = v.text.length > 5 ? 200 : 250;
+    g.font = `700 ${big}px ${TIMER_FONT}`;
+    g.fillText(v.text, cx, 290);
+    // How much is left, as a bar.
+    const bw = 720, bh = 26, bx = cx - bw / 2, by = 450;
+    g.lineWidth = 5;
+    g.strokeStyle = ink;
+    g.beginPath();
+    g.roundRect(bx, by, bw, bh, bh / 2);
+    g.stroke();
+    if (v.part > 0) {   // the fill sits inside the outline
+      const pad = 7, ih = bh - 2 * pad, iw = bw - 2 * pad;
+      g.beginPath();
+      g.roundRect(bx + pad, by + pad, Math.max(ih, iw * v.part), ih, ih / 2);
+      g.fill();
+    }
+    const foot = v.hint || v.others.join("   ·   ");
+    if (foot) {
+      g.font = `600 36px ${TIMER_FONT}`;
+      g.fillText(foot, cx, 540);
+    }
+  }
+  g.restore();
+  if (dim < 1) {
+    g.save();
+    g.globalAlpha = 1 - dim;
+    g.fillStyle = "#000";
+    g.fillRect(left, 0, W, H);
+    g.restore();
+  }
+}
 
 let mouth = { frame: 0, at: 0 };
 
@@ -469,7 +566,10 @@ function drawFace(g, left, dim, img = faceFrame()) {
 
 // Page 0 is the face (drawn by drawFace, not into the LED matrix).
 const FACE_PAGE = 0;
-const PAGES = [null, drawTransit, drawSports, drawToday, drawSettings];
+const TIMER_PAGE = 1;   // only in the carousel while a timer is going
+const PAGES = [null, null, drawTransit, drawSports, drawToday, drawSettings];
+/** Pages drawn on the canvas (the face, the timer), not in LEDs. */
+const canvasPage = (i) => (i === FACE_PAGE ? drawFace : i === TIMER_PAGE ? drawTimer : null);
 const SETTINGS_PAGE = PAGES.indexOf(drawSettings);
 
 // ── Carousel ──────────────────────────────────────────────────────
@@ -485,7 +585,7 @@ let shownSince = Date.now();
 
 function drawPage(m, i) {
   m.clear();
-  if (i === FACE_PAGE) return;
+  if (canvasPage(i)) return;
   PAGES[i](m);
   // Page dots along the bottom edge.
   const n = PAGES.length, w = n * 4 - 2, x0 = Math.round((COLS - w) / 2);
@@ -494,7 +594,10 @@ function drawPage(m, i) {
 
 function go(dir) {
   if (slide) return;
-  const to = (((page + dir) % PAGES.length) + PAGES.length) % PAGES.length;
+  const wrap = (i) => ((i % PAGES.length) + PAGES.length) % PAGES.length;
+  let to = wrap(page + dir);
+  // No timer going: swipes skip its page.
+  if (to === TIMER_PAGE && !timers().length && Math.abs(dir) === 1) to = wrap(to + dir);
   if (to === page) return;
   slide = { from: page, to, dir: Math.sign(dir), start: performance.now() };
   wake();
@@ -511,8 +614,8 @@ function render(t) {
     const offset = -Math.round(ease * COLS) * slide.dir;
     screen.paint(frame, offset, other);
     const otherOffset = offset + (offset < 0 ? COLS : -COLS);
-    if (slide.from === FACE_PAGE) drawFace(screen.ctx, offset * PITCH, screen.dim);
-    if (slide.to === FACE_PAGE) drawFace(screen.ctx, otherOffset * PITCH, screen.dim);
+    if (canvasPage(slide.from)) canvasPage(slide.from)(screen.ctx, offset * PITCH, screen.dim);
+    if (canvasPage(slide.to)) canvasPage(slide.to)(screen.ctx, otherOffset * PITCH, screen.dim);
     if (p >= 1) {
       page = slide.to;
       slide = null;
@@ -526,15 +629,18 @@ function render(t) {
     drawPage(frame, page);
     const face = page === FACE_PAGE;
     const img = face ? faceFrame() : null;
+    const tv = page === TIMER_PAGE ? timerView() : null;
     const held = holdStart === null ? -1 : Math.floor((Date.now() - holdStart) / 50);
     // The face's look includes whether its picture has loaded, so it's
     // repainted once it arrives (no need for the once-a-second repaint).
-    const look = [page, screen.dim, held, img ? img.src + img.complete : frame.cells.join()].join("|");
-    if (look !== painted || (!face && t - paintedAt > 1000)) {
+    const look = [page, screen.dim, held, img ? img.src + img.complete :
+      page === TIMER_PAGE ? JSON.stringify(tv) : frame.cells.join()].join("|");
+    if (look !== painted || (!face && page !== TIMER_PAGE && t - paintedAt > 1000)) {
       painted = look;
       paintedAt = t;
       // The face covers the whole canvas, so the LED dots under it are skipped.
       if (face) drawFace(screen.ctx, 0, screen.dim, img);
+      else if (page === TIMER_PAGE) drawTimer(screen.ctx, 0, screen.dim, tv);
       else screen.paint(frame);
       drawHold(screen.ctx);
     }
@@ -545,7 +651,24 @@ function render(t) {
   if (auto && idle && Date.now() - shownSince > pageMs) go(1);
   // Not rotating: BMO's face is home; come back to it 5 minutes after the
   // last touch.
-  if (!auto && idle && page !== FACE_PAGE && !shuttingDown) go(-page);
+  // (The timer page stays while a timer is going.)
+  const timing = timers().length > 0;
+  if (!auto && idle && page !== FACE_PAGE && !(page === TIMER_PAGE && timing) && !shuttingDown) go(-page);
+  // A timer rings: show it, wherever the board was.
+  if (ringing() && !slide && page !== TIMER_PAGE && !voiceActive() && !shuttingDown) go(TIMER_PAGE - page);
+  // A new timer: slide to it once BMO's done saying so.
+  if (newTimer && !voiceActive() && !slide && !shuttingDown) {
+    newTimer = false;
+    if (page !== TIMER_PAGE) go(TIMER_PAGE - page);
+  }
+  // Asked something while the timer was up ("how long's left?"): back to it.
+  if (wokeFrom === TIMER_PAGE && !voiceActive() && !voiceWoke && !slide) {
+    wokeFrom = null;
+    if (timing && page === FACE_PAGE) go(TIMER_PAGE - page);
+  }
+  // The last timer was stopped or cancelled: back to the face a moment later.
+  timersGoneAt = timing ? null : timersGoneAt ?? Date.now();
+  if (page === TIMER_PAGE && !timing && !slide && Date.now() - timersGoneAt > 2000 && !shuttingDown) go(-page);
   // BMO just woke: show the face, wherever the board was (once per wake).
   if (voiceWoke && !slide && !shuttingDown) {
     voiceWoke = false;
@@ -651,6 +774,10 @@ canvas.addEventListener("pointerup", (e) => {
   downX = null;
   pausedUntil = Date.now() + pauseAfterTouchMs();
   if (shuttingDown) return;
+  if (ringing()) {   // a touch silences a ringing timer
+    fetch("/api/timer/stop", { method: "POST" }).catch(() => {});
+    return;
+  }
   if (dx < -30) go(1);
   else if (dx > 30) go(-1);
   else if (page === SETTINGS_PAGE && !slide && tapSettings(at.x, at.y)) return;
