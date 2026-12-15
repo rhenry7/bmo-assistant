@@ -437,7 +437,7 @@ let newTimer = false;
 let timersGoneAt = null;
 const timers = () => voice.timers || [];
 const ringing = () => timers().some((t) => t.ringing);
-const TIMER_INK = "#0b0f0c";   // the face's dark lines (its background is FACE_BG)
+const TIMER_INK = "#000000";   // the face's dark lines (its background is FACE_BG)
 
 /** 605 s → "10:05"; 3725 s → "1:02:05". */
 function clock(s) {
@@ -528,14 +528,15 @@ function drawTimer(g, left, dim, v = timerView()) {
   g.beginPath();
   g.rect(left, 0, W, H);
   g.clip();
-  g.drawImage(timerGround(dark ? TIMER_INK : FACE_BG, dark ? "#141a16" : "#b2f4c0"), left, 0);
+  g.drawImage(timerGround(dark ? TIMER_INK : FACE_BG, dark ? "#141a16" : "#b6f8c4"), left, 0);
   for (let y = 0; y < ROWS; y++) {
     for (let x = 0; x < COLS; x++) {
       const c = m.cells[y * COLS + x];
       if (!c) continue;
       g.fillStyle = colors[c];
       g.beginPath();
-      g.arc(left + (x + 0.5) * PITCH, (y + 0.5) * PITCH, PITCH * 0.42, 0, Math.PI * 2);
+      // Lit dots nearly touch, so the numbers read dark from across a room.
+      g.arc(left + (x + 0.5) * PITCH, (y + 0.5) * PITCH, PITCH * 0.5, 0, Math.PI * 2);
       g.fill();
     }
   }
