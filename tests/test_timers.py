@@ -100,7 +100,25 @@ class Answers(unittest.TestCase):
 
     def ask(self, q):
         r = self.b.ask(q)
+        self.t.release()    # what the voice does once it's said the answer
         return r["intents"][0], r["answer"]
+
+    def test_counts_from_when_bmo_has_said_so(self):
+        # 2026-12-15: a 10 second timer showed 6 by the time the board got to it.
+        self.b.ask("set a timer for 10 seconds")
+        self.clock.t += 4                       # BMO saying "...starting now"
+        self.assertEqual(self.t.left(self.t.running()[0]), 10)
+        self.assertIsNone(self.t.snapshot()[0]["endsAt"])
+        self.t.release()
+        self.clock.t += 4
+        self.assertEqual(self.t.left(self.t.running()[0]), 6)
+
+    def test_a_held_timer_starts_by_itself(self):
+        self.b.ask("set a timer for 10 seconds")    # nothing releases it
+        self.clock.t += timers.HOLD_MAX_S + 1
+        self.t.check()
+        self.clock.t += 10
+        self.assertTrue(self.t.check())
 
     def test_set_in_many_words(self):
         for q in ("Hey BMO, set a timer for 10 seconds", "said a timer for two minutes",
@@ -178,6 +196,16 @@ class Ringing(unittest.TestCase):
         ring.join(3)
         self.assertFalse(ring.is_alive())
         self.assertEqual(t.ringing(), [])
+
+    def test_said_starts_held_timers(self):
+        t = timers.Timers()
+        v = voice.Voice(transcribe=None, log=lambda m: None, answer=lambda q: "Okay!",
+                        speak=lambda text: time.sleep(0.2))
+        v.said = t.release
+        t.set(10, hold=True)
+        v.respond("set a timer for 10 seconds")
+        self.assertIsNotNone(t.running()[0]["ends"])
+        self.assertAlmostEqual(t.left(t.running()[0]), 10, delta=0.1)   # from after the speech
 
     def test_listens_after_asking_back(self):
         played = []

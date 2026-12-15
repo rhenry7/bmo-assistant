@@ -464,6 +464,8 @@ class Handler(SimpleHTTPRequestHandler):
         if not question:
             return self.send_json({"error": "ask with ?q=your question"}, 400)
         answer = self.brain.answer(question) if quiet else self.voice.respond(question)
+        if quiet:
+            self.timers.release()   # nothing to say: a new timer starts now
         self.send_json({"question": question, "answer": answer, **self.brain.last_debug()})
 
     def do_POST(self):
@@ -614,6 +616,7 @@ def main():
         bmo_voice.Voice(transcribe=None, answer=Handler.brain.answer)
     Handler.voice.expects_reply = lambda: Handler.brain.expecting
     timers.on_ring = Handler.voice.ring
+    Handler.voice.said = timers.release
     server = ThreadingHTTPServer((args.host, args.port), partial(Handler, directory=str(WEB)))
     print(f"Transit Display on http://{args.host}:{args.port}")
     server.serve_forever()

@@ -438,7 +438,6 @@ let timersGoneAt = null;
 const timers = () => voice.timers || [];
 const ringing = () => timers().some((t) => t.ringing);
 const TIMER_INK = "#0b0f0c";   // the face's dark lines (its background is FACE_BG)
-const TIMER_FONT = "'DejaVu Sans', 'Helvetica Neue', Arial, sans-serif";
 
 /** 605 s → "10:05"; 3725 s → "1:02:05". */
 function clock(s) {
@@ -448,62 +447,96 @@ function clock(s) {
   return (h ? h + ":" : "") + mm + ":" + String(sec).padStart(2, "0");
 }
 
+/** Seconds left on timer [t] (its full length while it waits for BMO to say so). */
+const timerLeft = (t, now) => (t.endsAt == null ? t.seconds : (t.endsAt - now) / 1000);
+
 /** What the timer page shows now (its "look": repainted only when it changes). */
 function timerView(now = Date.now()) {
   const ts = timers();
   const ring = ts.find((t) => t.ringing);
   const main = ring || ts[0];
   if (!main) return null;
-  const left = ring ? 0 : (main.endsAt - now) / 1000;
+  const left = ring ? 0 : timerLeft(main, now);
+  // "1 HOUR 2 MINUTE 5 SECOND TIMER" won't fit across: "1:02:05 TIMER".
+  let name = `${main.label} timer`.toUpperCase();
+  if (textWidth(name) > 164) name = `${clock(main.seconds)} TIMER`;
   return {
-    main,
     text: clock(left),
-    label: ring ? "TIME'S UP!" : `${main.label} timer`.toUpperCase(),
+    label: ring ? "TIME'S UP!" : name,
     part: ring ? 0 : Math.max(0, Math.min(1, left / main.seconds)),
     flash: ring && Math.floor(now / 500) % 2 === 1,
-    others: ts.filter((t) => t !== main && !t.ringing).map((t) => clock((t.endsAt - now) / 1000)),
-    hint: ring ? "tap to stop" : "",
+    others: ts.filter((t) => t !== main && !t.ringing).map((t) => clock(timerLeft(t, now))),
+    hint: ring ? "TAP TO STOP" : "",
   };
 }
 
-/** The timer page: BMO's colours, mint with dark numbers (dark with mint
- * numbers, flashing, while it rings). Drawn like the face, not in LEDs. */
+// The timer page is drawn in the board's LED font, on the same dot grid, but
+// in BMO's colours: dark dots on the face's mint (mint on dark while it rings).
+const timerDots = new LedMatrix(COLS, ROWS);
+const timerGrounds = {};
+/** The page's background with its unlit dots, drawn once per colour pair. */
+function timerGround(bg, dot) {
+  const key = bg + dot;
+  if (timerGrounds[key]) return timerGrounds[key];
+  const c = document.createElement("canvas");
+  c.width = COLS * PITCH;
+  c.height = ROWS * PITCH;
+  const g = c.getContext("2d");
+  g.fillStyle = bg;
+  g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = dot;
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      g.beginPath();
+      g.arc((x + 0.5) * PITCH, (y + 0.5) * PITCH, PITCH * 0.36, 0, Math.PI * 2);
+      g.fill();
+    }
+  }
+  return (timerGrounds[key] = c);
+}
+
+/** The biggest LED-font scale at which [text] fits [width] cells. */
+const fitScale = (text, width, most) => {
+  for (let s = most; s > 1; s--) if (textWidth(text, s) <= width) return s;
+  return 1;
+};
+
+/** The timer page: the countdown big, its name above, how much is left as a bar. */
 function drawTimer(g, left, dim, v = timerView()) {
   const W = COLS * PITCH, H = ROWS * PITCH;
-  const bg = v?.flash ? TIMER_INK : FACE_BG, ink = v?.flash ? FACE_BG : TIMER_INK;
+  const dark = v?.flash;
+  const colors = {
+    ink: dark ? FACE_BG : TIMER_INK,
+    faint: dark ? "#2a3a2e" : "#9fdcae",
+  };
+  const m = timerDots;
+  m.clear();
+  if (v) {
+    const centre = (text, y, scale, color) => m.text(text, Math.round((COLS - textWidth(text, scale)) / 2), y, color, scale);
+    const ls = fitScale(v.label, 160, 2);
+    centre(v.label, 10, ls, "ink");
+    const bs = fitScale(v.text, 164, 6);
+    centre(v.text, 47 - Math.round((7 * bs) / 2), bs, "ink");
+    // How much is left, as a bar of dots.
+    const bw = 130, bx = Math.round((COLS - bw) / 2), lit = Math.round(bw * v.part);
+    m.rect(bx, 76, bw, 3, "faint");
+    if (lit) m.rect(bx, 76, lit, 3, "ink");
+    const foot = v.hint || v.others.join("  ");
+    if (foot) centre(foot, 88, fitScale(foot, 160, 1), "ink");
+  }
   g.save();
   g.beginPath();
   g.rect(left, 0, W, H);
   g.clip();
-  g.fillStyle = bg;
-  g.fillRect(left, 0, W, H);
-  if (v) {
-    const cx = left + W / 2;
-    g.fillStyle = ink;
-    g.textAlign = "center";
-    g.textBaseline = "middle";
-    g.font = `700 44px ${TIMER_FONT}`;
-    g.fillText(v.label, cx, 96);
-    const big = v.text.length > 5 ? 200 : 250;
-    g.font = `700 ${big}px ${TIMER_FONT}`;
-    g.fillText(v.text, cx, 290);
-    // How much is left, as a bar.
-    const bw = 720, bh = 26, bx = cx - bw / 2, by = 450;
-    g.lineWidth = 5;
-    g.strokeStyle = ink;
-    g.beginPath();
-    g.roundRect(bx, by, bw, bh, bh / 2);
-    g.stroke();
-    if (v.part > 0) {   // the fill sits inside the outline
-      const pad = 7, ih = bh - 2 * pad, iw = bw - 2 * pad;
+  g.drawImage(timerGround(dark ? TIMER_INK : FACE_BG, dark ? "#141a16" : "#b2f4c0"), left, 0);
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      const c = m.cells[y * COLS + x];
+      if (!c) continue;
+      g.fillStyle = colors[c];
       g.beginPath();
-      g.roundRect(bx + pad, by + pad, Math.max(ih, iw * v.part), ih, ih / 2);
+      g.arc(left + (x + 0.5) * PITCH, (y + 0.5) * PITCH, PITCH * 0.42, 0, Math.PI * 2);
       g.fill();
-    }
-    const foot = v.hint || v.others.join("   ·   ");
-    if (foot) {
-      g.font = `600 36px ${TIMER_FONT}`;
-      g.fillText(foot, cx, 540);
     }
   }
   g.restore();

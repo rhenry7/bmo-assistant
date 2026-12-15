@@ -12,6 +12,7 @@ import time
 MAX_TIMERS = 5
 MAX_SECONDS = 12 * 3600
 RING_S = 60            # a done timer rings this long unless stopped
+HOLD_MAX_S = 15        # a held timer starts by itself if nothing releases it
 
 # ── Durations ─────────────────────────────────────────────────────
 
@@ -121,27 +122,45 @@ class Timers:
     def __init__(self, clock=time.time):
         self.clock = clock
         self.lock = threading.Lock()
-        self.timers = []            # {"id", "seconds", "ends", "done": bool, "doneAt"}
+        self.timers = []            # {"id", "seconds", "ends" (None: held), "done": bool, "doneAt"}
         self.ids = itertools.count(1)
         self.on_ring = None
 
-    def set(self, seconds):
+    def set(self, seconds, hold=False):
+        """A new timer. [hold]: it waits at its full length until release()
+        (BMO counts from the end of "...starting now", not from when it heard
+        the question: on 2026-12-15 a 10 second timer showed 6 when the board
+        got to it)."""
         seconds = max(1, min(int(seconds), MAX_SECONDS))
         with self.lock:
             running = [t for t in self.timers if not t["done"]]
             if len(running) >= MAX_TIMERS:
                 return None
-            t = {"id": next(self.ids), "seconds": seconds, "ends": self.clock() + seconds, "done": False}
+            now = self.clock()
+            t = {"id": next(self.ids), "seconds": seconds, "ends": None if hold else now + seconds,
+                 "done": False, "setAt": now}
             self.timers.append(t)
             return dict(t)
 
-    def running(self):
-        """Timers still counting down, soonest first."""
+    def release(self):
+        """Starts the held timers' countdown now. Returns how many."""
+        now = self.clock()
         with self.lock:
-            return sorted((dict(t) for t in self.timers if not t["done"]), key=lambda t: t["ends"])
+            held = [t for t in self.timers if t["ends"] is None]
+            for t in held:
+                t["ends"] = now + t["seconds"]
+            return len(held)
+
+    def _end(self, t):
+        return t["ends"] if t["ends"] is not None else self.clock() + t["seconds"]
+
+    def running(self):
+        """Timers still counting down (or held), soonest first."""
+        with self.lock:
+            return sorted((dict(t) for t in self.timers if not t["done"]), key=self._end)
 
     def left(self, t):
-        return max(0.0, t["ends"] - self.clock())
+        return max(0.0, self._end(t) - self.clock())
 
     def cancel(self, seconds=None):
         """Cancels the running timers (only those of [seconds] if given), and
@@ -169,18 +188,22 @@ class Timers:
         Returns the timers that just ended."""
         now = self.clock()
         with self.lock:
-            ended = [t for t in self.timers if not t["done"] and t["ends"] <= now]
+            for t in self.timers:
+                if t["ends"] is None and now - t["setAt"] > HOLD_MAX_S:
+                    t["ends"] = now + t["seconds"]
+            ended = [t for t in self.timers if not t["done"] and t["ends"] is not None and t["ends"] <= now]
             for t in ended:
                 t["done"], t["doneAt"] = True, now
             self.timers = [t for t in self.timers if not (t["done"] and now - t["doneAt"] > RING_S)]
             return [dict(t) for t in ended]
 
     def snapshot(self):
-        """For the board: each timer's length and end (epoch ms), and whether
-        it's ringing."""
+        """For the board: each timer's length and end (epoch ms; None while
+        it's held), and whether it's ringing."""
         with self.lock:
-            ts = sorted(self.timers, key=lambda t: t["ends"])
-            return [{"id": t["id"], "seconds": t["seconds"], "endsAt": int(t["ends"] * 1000),
+            ts = sorted(self.timers, key=self._end)
+            return [{"id": t["id"], "seconds": t["seconds"],
+                     "endsAt": None if t["ends"] is None else int(t["ends"] * 1000),
                      "label": label(t["seconds"]), "ringing": t["done"]} for t in ts]
 
     def start(self, every_s=0.2):

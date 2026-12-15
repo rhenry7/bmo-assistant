@@ -1713,7 +1713,7 @@ class Brain:
         if not seconds:
             self.ctx_asked = True
             return self.say("timer.set", "ask")
-        t = self.timers.set(seconds)
+        t = self.timers.set(seconds, hold=True)   # counts from when BMO's said so
         if not t:
             return self.say("timer.set", "full", n=bmo_timers.MAX_TIMERS)
         name = bmo_timers.label(t["seconds"])

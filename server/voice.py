@@ -531,6 +531,7 @@ class Voice:
         self.carry = None           # a cut slice with "Hey BMO" in it, waiting for the rest
         self.talk = threading.Lock()  # one sound at a time: an answer, or a timer's alarm
         self.expects_reply = lambda: False  # the brain asked something back ("For how long?")
+        self.said = lambda: None    # an answer has been said (a new timer starts counting)
         self.mic = lambda: (0, 0)   # the mic's (background, speech needs) now, for the log
 
     def set(self, state, text="", question=""):
@@ -570,6 +571,7 @@ class Voice:
                         self.speak(reply)
             except Exception as e:  # no sound shouldn't lose the answer
                 self.log(f"voice: speaking failed: {e}")
+        self.said()
         self.set("answered", reply, question)
         if self.expects_reply():
             # "Set a timer" → "For how long?": the answer comes without "Hey BMO".

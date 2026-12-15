@@ -260,11 +260,12 @@ BMO Assistant is a copy of `transit-display`, the Raspberry Pi LED dot-matrix de
   - `END_SILENCE_MS` is now 600 (was 800).
   - The board repaints only when the picture changes (it used to repaint at 30 fps), which frees CPU for whisper.
   - Logs now include "speaking X s after you stopped talking" and "catching up on N bursts".
-- **2026-12-15: kitchen timers** ("Hey BMO, set a timer for 10 minutes"; committed, not yet on the Pi):
+- **2026-12-15: kitchen timers** ("Hey BMO, set a timer for 10 minutes"):
+  - A new timer is held at its full length until BMO has finished saying "...starting now" (`Timers.set(hold=True)`, released by `Voice.said`; on its own after `HOLD_MAX_S`). Before, a 10 second timer showed 6 by the time the board slid to it.
   - `server/timers.py`: `Timers` (up to 5, at most 12 h each), and `parse_duration` for what whisper writes ("ten minutes", "10-minute", "a minute and a half", "half an hour", "1:30", "10m").
   - Brain: `timer.set`, `timer.left` and `timer.cancel` (`timer_intent`, checked before everything else). Mishearings like "said a timer", "set a time for", "tymer" and "count down" are handled. "Set a timer" with no length gets "For how long?", and the voice then listens for the answer without "Hey BMO" (`Brain.expecting`, `Voice.expects_reply`).
   - A done timer: "Time's up!", then three-beep alarms (`voice.alarm_wav`) for up to 60 s. "Hey BMO" silences it at once, and so does a touch on the screen (`POST /api/timer/stop`) or "Hey BMO, stop". `Voice.talk` keeps one sound at a time, so an answer and the alarm don't fight over the speaker.
-  - Board: page 1 is the timer, mint (`FACE_BG`) with near-black numbers (`TIMER_INK`), flashing while it rings. It's drawn on the canvas like the face, not in LEDs. Swipes skip it when no timer is going. The board slides to it once BMO has said "Timer set", stays on it while a timer runs (no 5-minute return home), comes back to it after a question, shows it when a timer rings, and goes home 2 s after the last timer ends. `/api/voice` carries `timers`. Preview: `?demo&timer=600` (`timer=0`: ringing).
+  - Board: page 1 is the timer, in the board's 5×7 LED font on the same dot grid, but in BMO's colours: dark dots (`TIMER_INK`) on the face's mint (`FACE_BG`), flashing while it rings. Swipes skip it when no timer is going. The board slides to it once BMO has said "Timer set", stays on it while a timer runs (no 5-minute return home), comes back to it after a question, shows it when a timer rings, and goes home 2 s after the last timer ends. `/api/voice` carries `timers`. Preview: `?demo&timer=600` (`timer=0`: ringing).
 - **Open offers to the user:**
   - Uninstall Homebrew cmake/sox/ollama.
   - Restore the deleted `gemma:latest` Ollama model with `ollama pull gemma`.
