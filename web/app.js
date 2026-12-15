@@ -533,11 +533,10 @@ function drawTimer(g, left, dim, v = timerView()) {
     for (let x = 0; x < COLS; x++) {
       const c = m.cells[y * COLS + x];
       if (!c) continue;
+      // Each lit cell is a solid square: the font's pixel shape, in solid
+      // black (round dots left light gaps inside the numbers).
       g.fillStyle = colors[c];
-      g.beginPath();
-      // Lit dots nearly touch, so the numbers read dark from across a room.
-      g.arc(left + (x + 0.5) * PITCH, (y + 0.5) * PITCH, PITCH * 0.5, 0, Math.PI * 2);
-      g.fill();
+      g.fillRect(left + x * PITCH, y * PITCH, PITCH, PITCH);
     }
   }
   g.restore();
