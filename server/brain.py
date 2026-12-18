@@ -15,6 +15,7 @@ Try it on a laptop against live data:
   python3 server/brain.py "will it rain tomorrow"
   python3 server/brain.py            # type questions, one per line
 """
+import difflib
 import json
 import math
 import random
@@ -27,6 +28,7 @@ import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import calc
 import timers as bmo_timers
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -139,6 +141,26 @@ SHORTHAND = [(r"\btmrw?\b|\btomorow\b|\btommorow\b", "tomorrow"), (r"\btonite\b"
              (r"\b(\d+)\s*(?:a\.m\.|am)\b", r"\1 am"), (r"\b(\d+)\s*(?:p\.m\.|pm)\b", r"\1 pm")]
 
 
+# Whisper's usual mishearings of a question's first words (BMO's log,
+# 2026-12-17): "one is the next G train", "until next downtown bus",
+# "internet B48 bus" ("when's the next B38 bus"), "who in the last are snow
+# game", "that is 5 + 5", "how many days have you expressed in Christmases".
+HOLIDAY_W = r"(?:christmas|halloween|new year|thanksgiving|valentine|easter|hanukkah|independence day|july 4th)"
+MISHEARD = [
+    (r"\bchristmases\b", "christmas"),
+    (r"^(?:one|won|wan|until|and is|when the)(?:'s| is)?\s+(?:the\s+)?next\b", "when's the next"),
+    # "1's and Max R Smoke Game." (when's the next Arsenal game)
+    (r"^(?:1|one|won|when)(?:'s| is)\s+(?:and |the |in |a )?(?:max|next|necks|nest|nix)\b", "when's the next"),
+    (r"^(?:internet|in the next|and the next)\b", "when's the next"),
+    (r"^who (?:one|on|in|want|wan|win)\b(?=\s+(?:the\s+)?(?:last|next|it|that|yesterday|tonight)\b)", "who won"),
+    # "We want the first World Cup." (who won the last World Cup)
+    (r"^(?:we|he|so|who) (?:want|wan|went|won't|one|on)\b(?=\s+the\s+(?:last|first|next)\b)", "who won"),
+    (r"^that is\b", "what is"),
+    (r"^that'?s the (?:best|next)\b(?=.*\b(?:game|match|train|bus)\b)", "what's the next"),
+    (rf"^how many days\b(?!\s+(?:until|till|to)\b).*?\b(?={HOLIDAY_W})", "how many days until "),
+]
+
+
 def clean(text):
     q = (text or "").replace("’", "'").replace("‘", "'").strip()
     q = WAKE.sub("", q)
@@ -146,6 +168,8 @@ def clean(text):
     q = re.sub(r"\bbmo\b[,.!?]*", " ", q)
     q = re.sub(r"\bplease\b", " ", q)
     for pat, rep in SHORTHAND:
+        q = re.sub(pat, rep, q)
+    for pat, rep in MISHEARD:
         q = re.sub(pat, rep, q)
     q = re.sub(r"[?!.]+$", "", q)
     q = re.sub(r"[\s,]+$", "", q)
@@ -243,6 +267,38 @@ class Places:
                 hits.append(name)
         return hits
 
+    def team_like(self, q, close=0.8):
+        """A team whose name sounds like a few words of [q] ("are snow" →
+        ARSENAL), for when whisper mangles it. None if nothing's [close]."""
+        words = re.findall(r"[a-z0-9'-]+", q)
+        best, score = None, close - 1e-9
+        for i in range(len(words)):
+            for n in (1, 2, 3):
+                window = words[i:i + n]
+                if len(window) < n or all(w in STOP for w in window) or \
+                        any(w in NOT_NAMES or w in OTHER_TEAMS or re.fullmatch(SPORTS_W, w) for w in window):
+                    continue
+                key = sound_key(" ".join(window))
+                if len(key) < 4:
+                    continue
+                for name, names in self.teams:
+                    for alias in names:
+                        r = difflib.SequenceMatcher(None, key, sound_key(alias)).ratio()
+                        if r > score:
+                            best, score = name, r
+        return best
+
+    def bus_like(self, q):
+        """("B38", "B48"): a route of ours for one whisper got wrong, or None."""
+        m = re.search(r"\b([a-z])\s*-?\s*(\d{1,3})\b", q)
+        if not m:
+            return None
+        said = (m.group(1) + m.group(2)).upper()
+        same = [b for b in self.buses if b[:1].upper() == said[:1] and b.upper() != said]
+        if not same:
+            return None
+        return max(same, key=lambda b: difflib.SequenceMatcher(None, b.upper(), said).ratio()), said
+
     def other_team(self, q):
         return any(re.search(rf"\b{re.escape(t)}\b", q) for t in OTHER_TEAMS)
 
@@ -291,8 +347,30 @@ class Places:
         return None
 
 
+LETTER_SOUNDS = {"r": "ar", "s": "es", "b": "bee", "m": "em", "n": "en", "l": "el", "f": "ef", "x": "ex",
+                 "g": "gee", "k": "kay", "t": "tee", "d": "dee", "p": "pee", "a": "ay", "o": "oh"}
+NOT_NAMES = set("""the who what when where how is was did does do it to of in on at a an and or i you
+we they he she my your our this that will can next last best first game games match night tonight today tomorrow yesterday week
+weekend time they them their he she team play playing train bus the when's what's who's won win""".split())
+
+
+def sound_key(text):
+    """A rough key for how words sound: "are snow" and "Arsenal" → "arsn..",
+    "R-S" → "ar es". Spelled letters become their names, vowels after the
+    first sound are dropped, doubles collapse."""
+    t = re.sub(r"\b([a-z])\b", lambda m: LETTER_SOUNDS.get(m.group(1), m.group(1)), text.lower())
+    t = re.sub(r"[^a-z]", "", t)
+    for a, b in (("ph", "f"), ("ck", "k"), ("c", "k"), ("q", "k"), ("x", "ks"), ("z", "s")):
+        t = t.replace(a, b)
+    if not t:
+        return ""
+    key = t[0] + re.sub(r"[aeiouyhw]", "", t[1:])
+    return re.sub(r"(.)\1+", r"\1", key)
+
+
 def slots_of(q, places, now):
     s = Slots()
+    s["guessed"] = []   # names BMO took to mean one of ours ("B48" → the B38): said back
     s["day"], s["date"] = find_day(q, now)
     s["part"] = find_part(q)
     s["teams"] = places.team(q)
@@ -301,6 +379,18 @@ def slots_of(q, places, now):
     s["direction"] = places.direction(q)
     s["bus_dest"] = places.bus_dest(q)
     s["station"] = places.station(q)
+    shaped = bool(re.search(SPORTS_SHAPE, q))
+    if not s["teams"] and not places.other_team(q) and (shaped or re.search(SPORTS_W, q)):
+        # "the next ___ game": the blank is a team, so a looser match will do
+        team = places.team_like(q, close=0.6 if shaped else 0.8)
+        if team:
+            s["teams"] = [team]
+            s["guessed"].append(team_spoken(team))
+    if not s["buses"]:
+        got = places.bus_like(q)
+        if got and (re.search(r"\b(bus|buses|next|when'?s|coming)\b", q)):
+            s["buses"] = [got[0]]
+            s["guessed"].append(f"the {bus_spoken(got[0])}")
     s["other_team"] = places.other_team(q) and not s["teams"]
     return s
 
@@ -317,12 +407,34 @@ TRANSIT_W = (r"\b(trains?|subway|bus|buses|leave|leaving|catch|commute|delays?|d
              r"\bshould i run\b")
 
 
+# Words that settle a topic count twice; the rest ("play", "cold", "record",
+# "stop", "running") mean different things in different topics.
+STRONG_W = {
+    "weather": r"\b(weather|temperature|degrees|rain\w*|umbrella|snow\w*|forecast|freez\w*|storm\w*|drizzle|"
+               r"showers?|wind chill|feels like)\b",
+    "sports": r"\b(score|scores|game|games|match|won|beat|standings|playoffs|fixture|halftime|opponent)\b",
+    "transit": r"\b(trains?|subway|bus|buses|mta|station|delays?|delayed|uptown|downtown|northbound|southbound)\b",
+}
+# The shape of a question settles it even when whisper slips in a word from
+# another topic ("who won the last are snow game": "snow" isn't weather).
+SPORTS_SHAPE = (r"\b(last|next|tonight'?s?|today'?s|tomorrow'?s|this)\b(\s+\S+){0,3}\s+(game|match)\b|"
+                r"\bwhat'?s the score\b|\bwhat was the score\b|^who won\b.*\b(game|match)\b")
+SHAPES = {
+    "sports": SPORTS_SHAPE,
+    "transit": r"\bnext\b(\s+\S+){0,3}\s+(bus|train)\b|^when'?s the next \w+ (bus|train)\b",
+    "weather": r"^(will|is) it (going to |gonna )?(rain|snow|storm|be (cold|hot|warm|nice|sunny|windy|chilly))\b|"
+               r"\bdo i need (a |an )?(coat|jacket|umbrella|hat|gloves|scarf)\b",
+}
+
+
 def domain_scores(q, s):
     sc = {"weather": 0, "sports": 0, "transit": 0}
     sc["weather"] += len(re.findall(WEATHER_W, q))
     sc["sports"] += len(re.findall(SPORTS_W, q)) + 3 * bool(s["teams"]) + 2 * bool(s["other_team"])
     sc["transit"] += len(re.findall(TRANSIT_W, q)) + 3 * bool(s["routes"] or s["buses"]) + \
         2 * bool(s["station"]) + bool(s["direction"] or s["bus_dest"])
+    for d in sc:
+        sc[d] += len(re.findall(STRONG_W[d], q)) + 3 * bool(re.search(SHAPES[d], q))
     if has(q, r"\b(be|looking|look) like\b") and s["day"]:
         sc["weather"] += 1                 # "what's it gonna be like Saturday"
     if has(q, r"\bwhat'?s\b.*\bdoing\b") and (s["routes"] or s["buses"]):
@@ -330,6 +442,42 @@ def domain_scores(q, s):
     if sc["weather"] and has(q, r"\bplay(ing)? outside\b"):
         sc["sports"] = 0
     return sc
+
+
+# Words a sports question can have that aren't what it's about: with no team
+# of ours named, any other word ("world cup", "super bowl") means it's a
+# question for the lookup, not the board.
+SPORTS_CONTEXT = set("""last next night tonight today tomorrow yesterday week weekend morning afternoon evening
+time day days they them their he she guys we who what when where how did does do was were is are many much
+who's what's when's how's go going doing up""".split()) | set(WEEKDAYS)
+
+
+def other_subject(q, known=frozenset()):
+    """Words of [q] that aren't sports talk BMO knows ([known]: the words of
+    its own sports examples)."""
+    return [w for w in re.findall(r"[a-z0-9']+", q)
+            if w not in STOP and w not in SPORTS_CONTEXT and w not in known and stem(w) not in known
+            and not re.fullmatch(SPORTS_W, w) and len(w) > 2]
+
+
+QUESTION_START = (r"^(what|what's|who|who's|whose|where|where's|when|when's|why|how|how's|which|is|are|was|"
+                  r"were|do|does|did|can|could|will|would|should|tell me|explain|define|describe|give me|"
+                  r"show me|look up|search)\b")
+
+
+def looks_like_question(q, said=""):
+    """A real question to look up: a question word and something to look up,
+    or a name ("Julius Caesar": two capitalised words in whisper's [said]).
+    Not "this size, this size", "let's try to size" or "and": whisper's
+    guesses at noise or half a word (2026-12-17)."""
+    content = {w for w in re.findall(r"[a-z0-9]+", q) if w not in STOP and len(w) >= 3}
+    if not content:
+        return False
+    if re.match(QUESTION_START, q):
+        return True
+    # a capital that doesn't start a sentence marks a name ("Julius Caesar")
+    names = [w for part in re.split(r"[.!?]\s+", said or "") for w in part.split()[1:] if re.match(r"[A-Z][a-z]", w)]
+    return len(content) >= 2 and bool(names)
 
 
 def weather_intent(q, s):
@@ -509,10 +657,13 @@ class Brain:
         self.intents = {i["id"]: i for i in self.matrix["intents"]}
         self.places = Places(config)
         self.examples = self._expand_examples()
+        self.sports_words = frozenset(w for intent, words in self.examples if intent.startswith("sports.")
+                                      for w in words)
         self.fallback = fallback or Lookup(config, log=log)
         self.log = log
         self.lock = threading.Lock()
         self.timers = timers or bmo_timers.Timers()
+        self.said = ""                  # the question as whisper wrote it (its capitals mark names)
         self.expecting = False          # the last answer asked something back ("For how long?")
         self.ctx_asked = False          # set by an answer that asks back
         self.ctx = None                 # the last turn (for follow-ups)
@@ -577,6 +728,8 @@ class Brain:
         p = phrase_intent(q)
         if p:
             return p, s
+        if calc.convert(q) or calc.calculate(q):
+            return "math.calc", s
         sc = domain_scores(q, s)
         top = max(sc.values())
         t = time_intent(q, s)
@@ -593,11 +746,19 @@ class Brain:
             if dom == "weather":
                 return weather_intent(q, s), s
             if dom == "sports":
+                # "who won the last World Cup": not one of ours. (With "the
+                # next ___ game", one odd word is a mangled team name; two
+                # are something else: "the next World Cup game".)
+                other = [] if s["teams"] or s["other_team"] else other_subject(q, self.sports_words)
+                if len(other) >= (2 if re.search(SPORTS_SHAPE, q) else 1):
+                    return "fallback.lookup", s
                 return sports_intent(q, s, snap), s
             return transit_intent(q, s), s
         intent, score = self.nearest(q)
         if intent and score >= 0.6 and not intent.startswith("fallback"):
             return intent, s
+        if not looks_like_question(q, self.said):
+            return "fallback.unclear", s   # "this size, this size": don't look that up
         return "fallback.lookup", s
 
     def followup(self, q, now, snap):
@@ -693,6 +854,7 @@ class Brain:
         with self.lock:
             now = now or datetime.now()
             snap = self.snapshot() or {}
+            self.said = question or ""
             q = clean(question)
             parts = self.split(q, now, snap)
             answers, intents = [], []
@@ -704,6 +866,8 @@ class Brain:
                 except Exception as e:  # one bad answer shouldn't break BMO
                     self.log(f"brain: {intent} failed: {type(e).__name__}: {e}")
                     text = "Oops, I got mixed up. Try asking a different way?"
+                if s.get("guessed") and text and intent.split(".")[0] in ("sports", "transit"):
+                    text = f"I think you meant {join(s['guessed'])}. {text}"
                 answers.append(text)
                 intents.append(intent)
                 if not intent.startswith("control.") and intent != "chat.thanks":
@@ -1657,6 +1821,13 @@ class Brain:
             return self.say("time.until", "today", target=cap(name))
         return f"{n} day{'s' if n != 1 else ''} until {name}."
 
+    def a_math_calc(self, s, q, now, snap):
+        return calc.convert(q) or calc.calculate(q) or self.a_fallback_lookup(s, q, now, snap)
+
+    def a_fallback_unclear(self, s, q, now, snap):
+        return random.choice(["Sorry, I didn't catch that. Can you say it again?",
+                              "Hmm, I didn't quite hear that. Try again?"])
+
     # ── Briefings, chat and control ─────────────────────────────
 
     def a_briefing_morning(self, s, q, now, snap):
@@ -1897,7 +2068,7 @@ class Lookup:
 
     def ask_wikipedia(self, question, left=lambda: LOOKUP_S):
         q = clean(question)
-        topic = re.sub(r"^(tell me about|who (is|was|were|are)|what (is|was|are|were)( a| an| the)?|what's( a| an)?|"
+        topic = re.sub(r"^(tell me about|who (won|wins|win)( the)?|who (is|was|were|are)|what (is|was|are|were)( a| an| the)?|what's( a| an)?|"
                        r"where (is|was)|when (is|was|were|did)|how (tall|big|far|old|long|high|deep) (is|was|are)|"
                        r"do you know( about)?|explain|define)\s+", "", q)
         topic = re.sub(r"\b(built|made|born|founded|invented|discovered|created|written|from|located)\b$", "", topic).strip()
@@ -1917,13 +2088,28 @@ class Lookup:
         sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+(?=[A-Z])", extract) if x.strip()]
         if not sentences:
             return None
+        # The article has to be about something the question named: "the next
+        # B48" found the BMW X1, "this size" grain size (2026-12-17).
+        if not (topic_words(topic or q) & topic_words(title + " " + " ".join(sentences[:2]))):
+            self.log(f"brain: wikipedia's {title!r} isn't about {q!r}")
+            return None
         pick = sentences[0]
+        if re.match(r"^who (won|wins|win)\b", q):
+            pick = next((x for x in sentences if re.search(r"\b(won|win|winners?|champions?|defeat\w*|beat|title)\b",
+                                                           x)), pick)
         if q.startswith("when"):
             pick = next((x for x in sentences[:5] if re.search(r"\b1\d{3}\b|\b20\d{2}\b", x)), pick)
         elif re.match(r"^how (tall|big|far|old|long|high|deep|many|much)", q):
             pick = next((x for x in sentences[:5] if re.search(r"\d", x)), pick)
         pick = pick.replace("–", " to ")
         return pick if len(pick) < 400 else pick[:400].rsplit(" ", 1)[0] + "."
+
+
+def topic_words(text):
+    """The words that say what [text] is about (no numbers alone: "5 + 5"
+    isn't about GPT-5.5)."""
+    return {stem(w) for w in re.findall(r"[a-z0-9]+", text.lower())
+            if w not in STOP and not w.isdigit() and (len(w) >= 3 or re.search(r"\d", w))}
 
 
 def fetch(url, timeout=10):

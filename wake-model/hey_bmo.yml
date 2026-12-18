@@ -1,0 +1,66 @@
+# openWakeWord training settings for "Hey BMO" (Colab: see wake-model/README.md).
+# Keys follow openWakeWord's examples/custom_model.yml. In Colab these go in
+# the notebook's config cell: wake-model/colab-config-cell.py has it ready.
+
+model_name: hey_bmo
+
+# Piper reads "BMO" as letters ("bee em oh"), so spell the sound out.
+# Several spellings = more variety in the synthetic voices.
+target_phrase:
+  - "hey beemo"
+  - "hey bee mo"
+  - "hey beemoh"
+  - "hi beemo"
+  - "okay beemo"
+
+# Real words that sound close: the model must NOT fire on these.
+# (Mishearings of "Hey BMO" from BMO's logs, like "hey be more" and
+# "hey b now", are the real thing said by real people: they are NOT here.)
+custom_negative_phrases:
+  - "hey demo"
+  - "hey nemo"
+  - "hey memo"
+  - "hey emo"
+  - "hey mo"
+  - "hey bo"
+  - "hey bob"
+  - "hey bro"
+  - "hey beam"
+  - "hey bean"
+  - "hey beetle"
+  - "hey beto"
+  - "hey primo"
+  - "hey gizmo"
+  - "hey elmo"
+  - "hey bingo"
+  - "hey ben"
+  - "hey me"
+  - "hey you"
+  - "hey there"
+  - "hey everybody"
+  - "hey google"
+  - "hey siri"
+  - "alexa"
+  - "be more careful"
+  - "maybe more"
+  - "bee movie"
+  - "beam me up"
+  - "BMW"
+  - "B and O"
+  - "they beat him"
+  - "hey can you pass me the remote"
+  - "what's the weather"
+  - "when is the next G train"
+  - "what was the score of the game"
+
+n_samples: 5000           # synthetic "hey beemo" clips (about 10 min per 1,000 on a T4)
+n_samples_val: 1000
+tts_batch_size: 50
+augmentation_batch_size: 16
+augmentation_rounds: 1
+
+model_type: dnn
+layer_size: 32
+steps: 20000
+max_negative_weight: 1500
+target_false_positives_per_hour: 0.2   # about one false wake every 5 hours of talk/TV

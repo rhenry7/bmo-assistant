@@ -35,6 +35,13 @@ speech → text (whisper)
 - Expand shorthand: tmrw → tomorrow, tonite → tonight, "gonna" stays (examples include it).
 - Whisper mishears names: keep the whisper prompt seeded with the team, station
   and route names from `config.json` (the old `whisper_prompt` did this).
+- Whisper's usual slips at the start of a question are undone (`MISHEARD`):
+  "one is the next" / "until next" / "internet" → "when's the next", "who on
+  the last" → "who won the last", "that is" → "what is", "how many days …
+  Christmases" → "how many days until Christmas".
+- Names whisper mangles are matched by how they sound (`sound_key`): "are snow"
+  → Arsenal, "B48" → our B38. BMO then says what it took them to mean ("I
+  think you meant the B 38.") so a wrong guess is obvious.
 
 ## 2. Splitting multi-part questions
 
@@ -75,6 +82,20 @@ with nothing to attach to gets: "More about what?"
 3. **Small LLM, JSON only** (optional; Qwen3 0.6B with a grammar): it may only
    output `{"intent": <one of the ids>, "slots": {...}}`. Thinking off.
 4. **`fallback.lookup`**: Wikipedia first sentence, or cloud AI if enabled.
+   Only for something that looks like a question (a question word, or a name
+   of two words); else `fallback.unclear` ("Sorry, I didn't catch that"). The
+   article must share a word with the question, and for "who won …" BMO reads
+   the sentence about the winner.
+
+Before the topics: sums and unit conversions (`server/calc.py`, `math.calc`:
+"what is 5 + 5", "how many ounces in a cup") are answered on the spot.
+
+Topics are scored by their words: settling words ("game", "score", "snow",
+"bus") count twice, and a question's shape ("the last/next … game", "will it
+rain …", "the next … bus") adds 3, so a stray word from another topic
+("who won the last are snow game") doesn't win. A sports question with no team
+of ours and words BMO's sports examples don't have ("who won the last World
+Cup") goes to the lookup.
 
 When two domains tie (e.g. "is it running" could be trains or a game), ask one
 short question: "The trains or the game?"
@@ -146,3 +167,9 @@ Every intent lists what it `needs`. Before answering:
 
 Run any matcher (rules alone, embeddings, Qwen, Gemma) against them and compare
 the accuracy, on the Mac first, then on the Pi.
+
+`data/misheard.json` holds what whisper really wrote on BMO, what was meant and
+where it should land, plus questions near them that must keep working; the
+`Misheard` tests run all of them. To find new ones:
+`/usr/bin/python3 scripts/questions-from-log.py --pi` (or log files) lists every
+question BMO answered that isn't in it yet.

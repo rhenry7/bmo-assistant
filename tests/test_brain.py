@@ -379,5 +379,97 @@ class ClockJump(unittest.TestCase):
             ds.WAKERS[:] = wakers
 
 
+MISHEARD = json.loads((ROOT / "data" / "misheard.json").read_text())
+
+
+class Misheard(unittest.TestCase):
+    """What whisper really wrote on BMO (data/misheard.json): each lands where
+    it was meant to, and the questions around them still do."""
+
+    def check(self, cases, key):
+        b, now = make_brain()
+        wrong = []
+        for c in cases:
+            b.ctx = None
+            r = b.ask(c[key], now=now)
+            ok = expect_ok(r["intents"][0], c["expect"])
+            if ok and c.get("says"):
+                ok = c["says"] in r["answer"]
+            if ok and c.get("looks_up"):
+                ok = r["answer"] == f"(looked up: {c['looks_up']})"
+            if not ok:
+                wrong.append(f"{c[key]!r}: {r['intents'][0]} {r['answer'][:80]!r} (want {c['expect']} "
+                             f"{c.get('says') or c.get('looks_up') or ''})")
+        self.assertEqual(wrong, [])
+
+    def test_misheard(self):
+        self.check(MISHEARD["cases"], "heard")
+
+    def test_keep_working(self):
+        self.check(MISHEARD["keep_working"], "q")
+
+    def test_says_what_it_guessed(self):
+        b, now = make_brain()
+        self.assertTrue(b.ask("One is the next B48.", now=now)["answer"].startswith("I think you meant the B 38."))
+        self.assertFalse(b.ask("When's the next B38 bus?", now=now)["answer"].startswith("I think"))
+
+    def test_sound_key(self):
+        self.assertEqual(brain.sound_key("Arsenal")[:4], brain.sound_key("are snow"))
+        self.assertNotEqual(brain.sound_key("next"), brain.sound_key("knicks"))
+
+
+class Calc(unittest.TestCase):
+    def test_sums(self):
+        import calc
+        for q, want in [("what is 5 + 5", "5 plus 5 is 10."), ("what's 12 times 3", "12 times 3 is 36."),
+                        ("how much is twenty five plus seventeen", "25 plus 17 is 42."),
+                        ("what is 2 + 3 * 4", "2 plus 3 times 4 is 14."),
+                        ("what is 15 percent of 80", "15 percent of 80 is 12."),
+                        ("what's 7 squared", "7 squared is 49."),
+                        ("what is the square root of 144", "the square root of 144 is 12."),
+                        ("what is 100 divided by 3", "100 divided by 3 is 33.33.")]:
+            self.assertEqual(calc.calculate(q), want, q)
+        self.assertIn("divide by zero", calc.calculate("what is 10 divided by 0"))
+        for q in ["what is the weather", "who won the last world cup", "set a timer for 5 minutes", "5 minutes"]:
+            self.assertIsNone(calc.calculate(q), q)
+
+    def test_units(self):
+        import calc
+        for q, want in [("how many ounces in a cup", "There are 8 fluid ounces in a cup."),
+                        ("how many feet in a mile", "There are 5280 feet in a mile."),
+                        ("convert 5 miles to kilometers", "5 miles is 8.05 kilometers."),
+                        ("what is 70 fahrenheit in celsius", "70 degrees Fahrenheit is 21.1 degrees Celsius.")]:
+            self.assertEqual(calc.convert(q), want, q)
+        self.assertIsNone(calc.convert("how many people in new york"))
+
+
+class WikipediaAnswers(unittest.TestCase):
+    """ask_wikipedia's choices, with Wikipedia's replies made up."""
+
+    def lookup(self, question, title, extract):
+        replies = iter([json.dumps({"query": {"search": [{"title": title}]}}).encode(),
+                        json.dumps({"type": "standard", "extract": extract}).encode()])
+        old = brain.fetch
+        brain.fetch = lambda url, timeout=10: next(replies)
+        try:
+            return brain.Lookup({}, log=lambda m: None).ask_wikipedia(question)
+        finally:
+            brain.fetch = old
+
+    def test_not_about_the_question(self):
+        self.assertIsNone(self.lookup("the next b48", "BMW X1",
+                                      "The third generation of the BMW X1 consists of the U11 and the U12."))
+
+    def test_about_the_question(self):
+        self.assertTrue(self.lookup("what is the capital of france", "Paris",
+                                    "Paris is the capital and largest city of France.").startswith("Paris"))
+
+    def test_who_won_gives_the_winner(self):
+        got = self.lookup("who won the last world cup", "2022 FIFA World Cup",
+                          "The 2022 FIFA World Cup was the 22nd FIFA World Cup. It took place in Qatar. "
+                          "Argentina won the title after defeating France on penalties.")
+        self.assertTrue(got.startswith("Argentina won"), got)
+
+
 if __name__ == "__main__":
     unittest.main()

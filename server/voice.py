@@ -68,6 +68,18 @@ HEARD_SHOW_S = 8           # how long the board shows the answer afterwards
 DONT_KNOW = "I don't know that one yet. Ask me about the weather, the trains, or the game!"
 THINKING_AFTER_S = 1.2     # play a "let me think" clip if an answer takes longer
 THINKING_EVERY_S = 5
+# BMO's own "Hey BMO" model (server/wakeword.py, data/wake/): it scores every
+# 80 ms of sound, so BMO knows it was called as soon as the words are said,
+# without whisper writing out everything the room says first.
+WAKE_THRESHOLD = 0.5       # a score this high is "Hey BMO" (config voice.wakeThreshold)
+WAKE_BACK_MS = 200         # the question starts this long before the model's top score: it
+                           # peaks a little into what follows "Hey BMO" (2026-12-17, the
+                           # first words lost: "Until next downtown bus", "Internet B48 bus")
+WAKE_QUESTION_MS = 300     # this much speech after "Hey BMO" is a question (less: beep and wait)
+WAKE_DATA = Path(__file__).resolve().parent.parent / "data" / "wake"
+# The end of "Hey BMO" that's still in the clip after where the model heard
+# it: whisper writes it as "Mo, what's the weather?" or "Oh. What's...".
+WAKE_TAIL = re.compile(r"^\W*(?:b\W*)?(?:m\W*)?(?:o+h?|oe|ow)\b\W*", re.I)
 MIC_LOG_S = 300            # log the mic's loudest level this often
 PREPARE_EVERY_S = 3        # make the sound of common answers ahead this often (Prepare)
 LOG_MAX_BYTES = 2_000_000
@@ -202,7 +214,12 @@ def clean_transcript(text):
     and without the loops it writes for a noise ("door door door ...")."""
     text = re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*", " ", text or "")
     text = re.sub(r"\s+", " ", text).strip()
-    return "" if is_loop(text) else text
+    # A phrase said once, written over and over ("What time is it? What time
+    # is it? ..." x40, 2026-12-17 after the wake model woke BMO): keep one.
+    return "" if is_loop(text) else REPEATS.sub(r"\1", text)
+
+
+REPEATS = re.compile(r"(\b\w.{4,}?[.?!,]?)(?:\s+\1)+", re.I)   # twice is enough: "Let's try to size. Let's try to size."
 
 
 LOOP_MIN_WORDS = 8
@@ -533,6 +550,10 @@ class Voice:
         self.expects_reply = lambda: False  # the brain asked something back ("For how long?")
         self.said = lambda: None    # an answer has been said (a new timer starts counting)
         self.mic = lambda: (0, 0)   # the mic's (background, speech needs) now, for the log
+        self.wake = None            # wakeword.WakeWord (None: "Hey BMO" only from whisper's text)
+        self.wake_threshold = WAKE_THRESHOLD
+        self.wake_mode = "both"     # "both": the model or whisper's text wakes BMO;
+                                    # "model": only the model (whisper hears nothing until then)
 
     def set(self, state, text="", question=""):
         with self.lock:
@@ -629,7 +650,7 @@ class Voice:
                     self.clip("thinking")
                     wait = THINKING_EVERY_S
 
-    def on_burst(self, pcm, merged=False, cut=False):
+    def on_burst(self, pcm, merged=False, cut=False, score=None):
         """One burst of speech (or several, [merged]): wake up, or take the
         question if awake. [cut]: the (last) burst was cut at MAX_BURST_MS and
         the talk goes on. Returns True when BMO made a sound (so the mic's
@@ -665,8 +686,9 @@ class Voice:
         # misses far-away talk by not noticing it, or by mishearing it.
         level, band = speech_level(pcm)
         noise, needs = self.mic()
+        model = "" if score is None else f"; wake model {score:.2f}"
         self.log(f"voice: heard {text!r} (level {level:.0f}, voice band {band:.0f}; "
-                 f"background {noise:.0f}, speech needs {needs:.0f})")
+                 f"background {noise:.0f}, speech needs {needs:.0f}{model})")
         woke, rest = (True, text) if asking else (find_wake if merged else split_wake)(text)
         if cut and woke and not carried and cut_short(rest):   # held back once at most
             # "... Hey BMO, what's the–" | cut | "next G train?": answering now
@@ -707,6 +729,64 @@ class Voice:
             self.play(beep_wav())
         return True
 
+    def on_wake(self, pcm, score, cut=False):
+        """The wake model heard "Hey BMO"; [pcm] is the sound from there on.
+        What follows is the question, and whisper only hears that. A bare
+        "Hey BMO" gets its beep without waiting on whisper at all. Returns
+        True when BMO made a sound."""
+        self.log(f"voice: woke (wake model {score:.2f})")
+        if cut:
+            # Still talking at MAX_BURST_MS: the next slice has the rest.
+            self.carry = pcm
+            self.waiting_since = time.time()
+            self.set("listening")
+            return False
+        question = ""
+        if self.spoken_ms(pcm) >= WAKE_QUESTION_MS:
+            started = time.time()
+            try:
+                text = clean_transcript(self.transcribe(pcm))
+            except Exception as e:
+                self.log(f"voice: transcribe failed: {e}")
+                text = ""
+            self.log(f"voice: {len(pcm) / 2 / RATE:.1f} s after the wake word understood in "
+                     f"{time.time() - started:.1f} s: {text!r}")
+            woke, rest = find_wake(text)
+            question = rest if woke else WAKE_TAIL.sub("", text, count=1).strip()
+        if question:
+            self.respond(question)
+            return True
+        self.waiting_since = time.time()
+        self.set("listening")
+        if self.more_speech():
+            return False   # the question's already being said: no beep over it
+        self.play(beep_wav())
+        return True
+
+    def spoken_ms(self, pcm):
+        """How much of [pcm] is louder than what counts as speech right now."""
+        needs = max(MIN_RMS, self.mic()[1])
+        step = FRAME * 2
+        return FRAME_MS * sum(rms(pcm[i:i + step]) > needs for i in range(0, len(pcm) - step + 1, step))
+
+    def heard_wake(self, frame, detector, live):
+        """Runs the wake model on one frame of the mic. Notes where in the
+        burst "Hey BMO" scored highest (its end: the question starts there),
+        and shows BMO listening the moment it's heard."""
+        score = self.wake.feed(frame)
+        if not detector.in_speech:
+            return
+        live["best"] = max(live["best"], score)
+        if score < self.wake_threshold or self.waiting_since is not None or self.carry is not None:
+            return
+        first = live["hit"] is None
+        if first or score > live["hit"][0]:
+            live["hit"] = (score, len(detector.burst) * FRAME * 2)
+        if first and not self.busy:
+            # The face (and a ringing timer) know at once. (Busy: whisper's on
+            # earlier talk, or BMO's answering: then the hit waits its turn.)
+            self.set("listening")
+
     def tick(self, talking=False):
         """Gives up on a question that never came (not while someone's talking:
         that may be the question, or while BMO's working on what it heard)."""
@@ -722,7 +802,8 @@ class Voice:
         BMO never falls behind the room."""
         lock = threading.Condition()
         pending = []              # (bursts not understood yet)
-        live = {"detector": SpeechDetector(), "reset": False, "stop": False}
+        # hit: (score, where in the burst) the wake model heard "Hey BMO"; best: its top score
+        live = {"detector": SpeechDetector(), "reset": False, "stop": False, "hit": None, "best": 0.0}
         self.mic = lambda: (live["detector"].noise or 0, live["detector"].threshold())
         self.more_speech = lambda: bool(pending) or live["detector"].in_speech
 
@@ -733,18 +814,33 @@ class Voice:
                         lock.wait()
                     if live["stop"]:
                         return
-                    bursts, ended, cut = [b for b, _, _ in pending], pending[-1][1], pending[-1][2]
+                    heard = list(pending)
+                    bursts, ended, cut = [h[0] for h in heard], heard[-1][1], heard[-1][2]
                     pending.clear()
                     self.busy = True
                 try:
                     if len(bursts) > 1:
                         self.log(f"voice: catching up on {len(bursts)} bursts at once")
                     self.heard_at = ended
-                    # After a cut slice with "Hey BMO" (self.carry) the next
-                    # burst goes on from it: keep it, whatever piled up after.
-                    pcm = (MERGE_GAP.join(bursts) if self.carry is not None
-                           else merge_bursts(bursts, self.waiting_since is not None))
-                    made_sound = self.on_burst(pcm, merged=True, cut=cut)
+                    hits = [i for i, h in enumerate(heard) if h[3]]
+                    calling = self.waiting_since is None and self.carry is None
+                    if hits and calling:
+                        # The model heard "Hey BMO": the question is what came
+                        # after it (in that burst, and any that came after).
+                        i = hits[-1]
+                        score, at = heard[i][3]
+                        at = max(0, at - WAKE_BACK_MS * RATE // 1000 * 2)
+                        made_sound = self.on_wake(MERGE_GAP.join([bursts[i][at:], *bursts[i + 1:]]),
+                                                  score, cut=cut)
+                    elif self.wake and self.wake_mode == "model" and calling:
+                        made_sound = False   # no "Hey BMO": whisper needn't hear it
+                    else:
+                        # After a cut slice with "Hey BMO" (self.carry) the next
+                        # burst goes on from it: keep it, whatever piled up after.
+                        pcm = (MERGE_GAP.join(bursts) if self.carry is not None
+                               else merge_bursts(bursts, self.waiting_since is not None))
+                        made_sound = self.on_burst(pcm, merged=True, cut=cut,
+                                                   score=max(h[4] for h in heard) if self.wake else None)
                 except Exception as e:  # never stop listening
                     self.log(f"voice: {e}")
                     made_sound = False
@@ -771,12 +867,19 @@ class Voice:
                         stream.drain()
                         pending.clear()
                         live["detector"] = SpeechDetector()
+                        live["hit"], live["best"] = None, 0.0
+                        if self.wake:
+                            self.wake.reset()
                         live["reset"] = False
                         lock.notify_all()
                     detector = live["detector"]
                     burst = detector.feed(frame)
+                    if self.wake:
+                        self.heard_wake(frame, detector, live)
                     if burst:
-                        pending.append((burst, time.time() - END_SILENCE_MS / 1000, detector.cut))
+                        pending.append((burst, time.time() - END_SILENCE_MS / 1000, detector.cut,
+                                        live["hit"], live["best"]))
+                        live["hit"], live["best"] = None, 0.0
                         lock.notify_all()
                 loudest = max(loudest, detector.level)
                 if time.time() - since >= MIC_LOG_S:
@@ -920,6 +1023,13 @@ def start(config, root, answer=None, preview=None):
                   log=log, answer=answer, speak=make_speaker(cfg, home, speaker, log),
                   sounds=Sounds(cfg.get("sounds") or root / "sounds") if cfg.get("clips", True) else None)
 
+    voice.wake_mode = cfg.get("wake", "both")   # "both", "model", or "text" (whisper only)
+    if voice.wake_mode != "text":
+        voice.wake = load_wake_model(home, log)
+        voice.wake_threshold = cfg.get("wakeThreshold", WAKE_THRESHOLD)
+        if voice.wake:
+            log(f"voice: wake model on ({voice.wake_mode}, threshold {voice.wake_threshold})")
+
     if voice.speak and cfg.get("ack", True):
         voice.ack = chirp_wav()
     if voice.speak and preview and cfg.get("prepare", True) and hasattr(voice.speak, "prepare"):
@@ -931,6 +1041,17 @@ def start(config, root, answer=None, preview=None):
         voice.run_mic(mic)
     threading.Thread(target=run, daemon=True, name="voice").start()
     return voice
+
+
+def load_wake_model(home, log):
+    """BMO's "Hey BMO" model, or None. numpy and onnxruntime come from the
+    system, or from [home]/wake-py (pi/setup-voice.sh puts them there)."""
+    import sys
+    extra = Path(home) / "wake-py"
+    if extra.is_dir() and str(extra) not in sys.path:
+        sys.path.append(str(extra))
+    import wakeword
+    return wakeword.load(WAKE_DATA, log=log)
 
 
 def file_log(path):

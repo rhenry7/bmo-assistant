@@ -85,6 +85,11 @@ class WakeWords(unittest.TestCase):
             self.assertFalse(voice.split_wake(text)[0], text)
 
     def test_clean_transcript(self):
+        self.assertEqual(voice.clean_transcript("What time is it? " * 40), "What time is it?")
+        self.assertEqual(voice.clean_transcript("Hey BMO, next G train. Next G train. Next G train. Next G train."),
+                         "Hey BMO, next G train.")
+        self.assertEqual(voice.clean_transcript("Go go go, team."), "Go go go, team.")
+        self.assertEqual(voice.clean_transcript("No, no. What's the weather?"), "No, no. What's the weather?")
         self.assertEqual(voice.clean_transcript(" [BLANK_AUDIO]\n"), "")
         self.assertEqual(voice.clean_transcript("(wind blowing) Hey BMO [music]"), "Hey BMO")
 
@@ -656,6 +661,95 @@ class Ahead(unittest.TestCase):
         import wave
         with wave.open(io.BytesIO(voice.chirp_wav())) as w:
             self.assertLess(w.getnframes() / w.getframerate(), 0.3)
+
+
+class FakeWake:
+    """Stands in for wakeword.WakeWord: "Hey BMO" is tone at level 5000, its
+    score rising while it lasts (so it peaks at its end, like the model's)."""
+
+    def __init__(self):
+        self.run = 0
+        self.resets = 0
+
+    def feed(self, frame):
+        loudest = max(abs(x) for x in array.array("h", frame))
+        self.run = self.run + 1 if 4900 < loudest <= 5000 else 0
+        return min(0.99, 0.5 + 0.02 * self.run) if self.run else 0.0
+
+    def reset(self):
+        self.resets += 1
+        self.run = 0
+
+
+HEY = tone(700, 5000)
+
+
+class WakeModel(unittest.TestCase):
+    def listen(self, audio, said, mode="both"):
+        calls, beeps, answers, logs = [], [], [], []
+
+        def transcribe(pcm):
+            calls.append(pcm)
+            time.sleep(0.05)
+            return said.pop(0) if said else ""
+        v = voice.Voice(transcribe, play=beeps.append, log=logs.append,
+                        answer=lambda q: answers.append(q) or "Sunny.")
+        v.wake, v.wake_mode = FakeWake(), mode
+        v.run_live(LiveStream(audio, done=lambda: bool(answers or beeps) and not v.busy))
+        return v, calls, beeps, answers, logs
+
+    def test_question_in_one_breath(self):
+        """"Hey BMO, what's the weather?": whisper hears only the question."""
+        audio = noise(500) + HEY + tone(900) + noise(1500)
+        v, calls, beeps, answers, logs = self.listen(audio, ["Mo, what's the weather?"])
+        self.assertEqual(answers, ["what's the weather?"])
+        self.assertEqual(len(calls), 1)
+        # not the whole burst (300 ms lead-in, "Hey BMO", the question, 600 ms quiet):
+        # all but the last WAKE_BACK_MS of "Hey BMO" is left out
+        burst_ms = 300 + 700 + 900 + voice.END_SILENCE_MS
+        self.assertLessEqual(len(calls[0]) // 32, burst_ms - (300 + 700 - voice.WAKE_BACK_MS) + 60)
+        self.assertTrue(any("wake model" in m for m in logs))
+
+    def test_bare_hey_bmo_beeps_without_whisper(self):
+        audio = noise(500) + HEY + noise(1500)
+        v, calls, beeps, answers, logs = self.listen(audio, [])
+        self.assertEqual(calls, [])                 # whisper never ran
+        self.assertEqual(len(beeps), 1)
+        self.assertEqual(v.snapshot()["state"], "listening")
+
+    def test_text_still_wakes_when_both(self):
+        """The model missed it, whisper's text didn't: still answered."""
+        audio = noise(500) + tone(900) + noise(1500)
+        v, calls, beeps, answers, logs = self.listen(audio, ["Hey BMO, what time is it?"])
+        self.assertEqual(answers, ["what time is it?"])
+        self.assertTrue(any("wake model 0.00" in m for m in logs))   # its score is logged
+
+    def test_model_only_skips_whisper(self):
+        audio = noise(500) + tone(900) + noise(1500)
+        v, calls, beeps, answers, logs = self.listen(audio, ["Hey BMO, what time is it?"], mode="model")
+        self.assertEqual(calls, [])
+        self.assertEqual(answers, [])
+
+    def test_wake_tail(self):
+        for said, left in [("Mo, what's the weather?", "what's the weather?"),
+                           ("Oh. When's the next G?", "When's the next G?"),
+                           ("BMO, set a timer.", "set a timer."),
+                           ("Okay what time is it", "Okay what time is it"),
+                           ("Moving on, the score?", "Moving on, the score?")]:
+            self.assertEqual(voice.WAKE_TAIL.sub("", said, count=1).strip(), left)
+
+
+class RealWakeModel(unittest.TestCase):
+    """server/wakeword.py with the real model files (needs numpy and onnxruntime)."""
+
+    def test_quiet_scores_nothing(self):
+        try:
+            import wakeword
+            w = wakeword.WakeWord(voice.WAKE_DATA)
+        except ImportError:
+            self.skipTest("no numpy/onnxruntime here")
+        self.assertLess(max(w.feed(noise(30)) for _ in range(100)), 0.1)
+        self.assertLess(w.feed(talk(3000)), 0.5)
 
 
 if __name__ == "__main__":

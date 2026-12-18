@@ -8,6 +8,7 @@
 #                                   #    autostart: pi/firstrun.sh), for changes in pi/*.service
 #   ./scripts/deploy.sh --reboot    # copy, then restart the whole Pi
 #   ./scripts/deploy.sh --logs      # just show the Pi's BMO logs
+#   ./scripts/deploy.sh --restart   # just restart the board and its screen (no copy)
 #
 # The Pi: PI=user@host (default: your Mac username @raspberrypi.local).
 # One-time setup: see "Deploying over the network" in docs/CONTEXT.md.
@@ -51,6 +52,7 @@ fi
 [ -f config.json ] || { echo "Create config.json first (copy config.example.json)."; exit 1; }
 [ -d vendor ] || ./scripts/vendor.sh
 
+if [ "${1:-}" != "--restart" ]; then
 echo "Copying to $PI:$APP ..."
 export COPYFILE_DISABLE=1
 # -t and --modify-window: only changed files are sent (the card's FAT
@@ -61,6 +63,7 @@ rsync -rt --modify-window=2 --delete --itemize-changes \
   -e "ssh $SSH_OPTS" --rsync-path="sudo rsync" \
   web server pi vendor data sounds config.json "$PI:$APP/" | { grep -v '^\.' || true; }
 "${SSH[@]}" "$PI" sync
+fi
 
 if [ "${1:-}" = "--setup" ]; then
   echo "Redoing the Pi's setup (pi/firstrun.sh)..."

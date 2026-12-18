@@ -71,8 +71,22 @@ TTS
 # (unless no Piper worked last time: .piper-failed).
 fast_ok() { [ "$PIPER_ARCH" != armv7l ] || [ -f "$DIR/.whisper-neon-tried" ]; }
 voice_ok() { grep -q "with Piper" "$DIR/bmo-tts" 2>/dev/null || [ -f "$DIR/.piper-failed-v5" ]; }
+# BMO's "Hey BMO" model (server/wakeword.py) runs on numpy and onnxruntime,
+# which Pi OS's Python lacks: they go in $DIR/wake-py. Without them (no
+# internet yet, or 32-bit Pi OS: no onnxruntime build) BMO listens for
+# "Hey BMO" in whisper's text instead, as before.
+wake_ok() { PYTHONPATH="$DIR/wake-py" python3 -c "import numpy, onnxruntime" 2>/dev/null; }
+install_wake() {
+  wake_ok && { echo "wake model: numpy and onnxruntime ok"; return 0; }
+  python3 -m pip --version >/dev/null 2>&1 || apt-get install -y python3-pip || return 1
+  rm -rf "$DIR/wake-py.new"
+  python3 -m pip install --quiet --no-cache-dir --target "$DIR/wake-py.new" numpy onnxruntime \
+    && rm -rf "$DIR/wake-py" && mv "$DIR/wake-py.new" "$DIR/wake-py" && wake_ok \
+    && echo "wake model: installed numpy and onnxruntime"
+}
 if [ -x "$CLI" ] && [ -s "$DIR/models/$MODEL" ] && [ -s "$DIR/whisper-model" ] && [ -x "$DIR/bmo-tts" ] && fast_ok && voice_ok && tts_ok; then
   echo "Already installed ($(sed -n 2p "$DIR/bmo-tts"))."
+  install_wake || echo "wake model: not installed (BMO wakes on whisper's text)"
   touch "$DIR/.done" "$DIR/.done-v6"
   systemctl restart transit-display.service || true
   exit 0
@@ -211,6 +225,8 @@ if [ "$VOICE_OK" != 1 ]; then
   if tts_ok; then echo "voice: no Piper works; using espeak-ng (more robotic)"; VOICE_OK=1
   else echo "voice: espeak-ng failed too: $(tail -c 300 /tmp/bmo-tts.err)"; fi
 fi
+
+install_wake || echo "wake model: not installed (BMO wakes on whisper's text)"
 
 echo "--- check ---"
 OK=1

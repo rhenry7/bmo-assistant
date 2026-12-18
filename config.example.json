@@ -63,6 +63,8 @@
     "speaker": "auto",
     "beep": true,
     "clips": true,
+    "wake": "both",
+    "wakeThreshold": 0.5,
     "voiceName": "en_GB-semaine-medium",
     "speaker_id": 3,
     "pitch": 1.0

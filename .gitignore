@@ -17,3 +17,7 @@ status.txt
 voice/
 bmo-log.txt
 backups/
+
+# Wake-word training material: overheard.txt is people talking near BMO
+wake-model/corpus/
+wake-model/.venv/
